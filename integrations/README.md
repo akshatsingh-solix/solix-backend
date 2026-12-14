@@ -1,6 +1,6 @@
 # MarkHub on www.solix.com
 
-The full specification is [docs/solixcom-integration.md](../docs/solixcom-integration.md). It covers the audit of
+Test and go-live steps, consent checks and the compliance pack: [docs/solixcom-go-live-runbook.md](../docs/solixcom-go-live-runbook.md). The full specification is [docs/solixcom-integration.md](../docs/solixcom-integration.md). It covers the audit of
 the live site, every change on both sides, hosting on AWS, the rollout and the off switches.
 
 | Folder or file | What it is |

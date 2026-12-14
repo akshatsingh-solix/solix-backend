@@ -384,6 +384,11 @@ async def _rescore_loop():
             await rescore_all()
         except Exception:
             logger.exception("periodic rescore failed")
+        try:  # anonymous browsing profiles are kept no longer than the visitor id lives (13 months)
+            from intent import purge_anonymous_visitors
+            await purge_anonymous_visitors()
+        except Exception:
+            logger.exception("anonymous visitor purge failed")
         try:
             import radar_service  # decay moves Radar account scores too
             await radar_service.recompute_all()

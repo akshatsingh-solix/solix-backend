@@ -7,7 +7,10 @@
  * the visitor accepts the "Analytics" category; withdrawing it later stops tracking and removes the identifier.
  * MarkHub shows no banner of its own (markhubConfig.ownBanner = true turns one on, for a site without a consent tool).
  *
- * After consent: an anonymous visitor id, and page views, engaged reading (45s active), deep scroll (75%),
+ * Before consent nothing is written to the browser (except markhub_internal, which staff set on purpose with
+ * ?solix_internal=1). Global Privacy Control: the visitor's network is never looked up with third-party providers.
+ *
+ * After consent: an anonymous visitor id (renewed after 13 months), and page views, engaged reading (45s active), deep scroll (75%),
  * demo/contact/trial clicks, resource views, PDF downloads (by file) and lead-form views, batched to /api/track.
  * Adds a hidden "markhub_visitor_id" field to every form, so the WordPress plugin can link the submission to the
  * visitor's browsing. ?solix_internal=1 marks this browser as Solix staff (kept out of every metric).
@@ -55,6 +58,7 @@
     return p;
   }
   var FLUSH_MS = 4000;
+  var VID_MAX_AGE_MS = 395 * 24 * 3600 * 1000; // 13 months: a new anonymous id after that (CNIL guidance)
 
   // --- storage that never throws (private windows, blocked storage) ---------------------------------------------
   function get(area, k) { try { return window[area].getItem(k); } catch (e) { return null; } }
@@ -114,6 +118,7 @@
     if (value !== "all") {
       del("localStorage", VID_KEY);
       del("sessionStorage", SESSION_KEY);
+      del("sessionStorage", TOUCH_KEY);
       queue = [];
     }
     hideBanner();
@@ -149,10 +154,15 @@
   }
 
   // --- identity, session, context --------------------------------------------------------------------------------
+  // Stored as "<id>.<created, base 36 ms>" so the id can be renewed after 13 months; only <id> is sent.
   function visitorId() {
     if (!granted()) return null;
-    var id = get("localStorage", VID_KEY);
-    if (!id) { id = uid(); set("localStorage", VID_KEY, id); }
+    var raw = get("localStorage", VID_KEY) || "", now = Date.now(), dot = raw.lastIndexOf(".");
+    var id = dot > 0 ? raw.slice(0, dot) : raw;
+    var born = dot > 0 ? parseInt(raw.slice(dot + 1), 36) : (raw ? now : NaN); // an undated id from tag 1.x: date it now
+    if (!id || !(born > 0) || now - born > VID_MAX_AGE_MS || born > now + 864e5) { id = uid(); born = now; }
+    var stored = id + "." + born.toString(36);
+    if (stored !== raw) set("localStorage", VID_KEY, stored);
     return id;
   }
 
@@ -166,17 +176,26 @@
     return s;
   }
 
-  // Where the visitor came from: read on the landing page, kept for the session.
+  // Where the visitor came from: read on the landing page and kept in memory; saved for the session (so later pages
+  // know the landing page) only once Analytics is accepted.
+  function referrerOrigin() {
+    // Only the referring site and path: a full URL's query string can carry personal data.
+    try {
+      if (!document.referrer) return "";
+      var r = new URL(document.referrer);
+      return r.host === location.host ? "" : (r.origin + r.pathname).slice(0, 300);
+    } catch (e) { return ""; }
+  }
   var touch = (function () {
     var t = null;
     try { t = JSON.parse(get("sessionStorage", TOUCH_KEY) || "null"); } catch (e) { t = null; }
     if (t) return t;
-    t = { landing: sitePath(location.pathname), referrer: document.referrer && document.referrer.indexOf(location.host) === -1 ? document.referrer.slice(0, 300) : "" };
+    t = { landing: sitePath(location.pathname), referrer: referrerOrigin() };
     var p = new URLSearchParams(location.search);
     ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content"].forEach(function (k) { if (p.get(k)) t[k] = p.get(k).slice(0, 120); });
-    set("sessionStorage", TOUCH_KEY, JSON.stringify(t));
     return t;
   })();
+  function saveTouch() { set("sessionStorage", TOUCH_KEY, JSON.stringify(touch)); }
 
   // Staff: ?solix_internal=1 marks this browser as Solix's own (kept out of every MarkHub metric), ?solix_internal=0
   // clears it. Signing in to MarkHub can't mark it here: www.solix.com has its own browser storage.
@@ -190,6 +209,7 @@
     c.lang = (document.documentElement.lang || "en").slice(0, 8);
     c.site = location.host;
     if (testSite) c.test = 1;
+    if (gpc) c.gpc = 1; // Global Privacy Control: no third-party lookup of the visitor's network
     if (get("localStorage", INTERNAL_KEY) === "1") c.internal = 1;
     return c;
   }
@@ -283,6 +303,7 @@
   function start() {
     if (started || !granted()) return;
     started = true;
+    saveTouch();
     session = sessionId();
     if (session.fresh) track("session_start");
     track(/^\/resources\//.test(sitePath(location.pathname)) ? "resource_view" : "page_view", { title: (document.title || "").slice(0, 150) });
@@ -313,6 +334,7 @@
     queue = [];
     del("localStorage", VID_KEY);
     del("sessionStorage", SESSION_KEY);
+    del("sessionStorage", TOUCH_KEY);
     var inputs = document.querySelectorAll('input[name="markhub_visitor_id"]');
     for (var i = 0; i < inputs.length; i++) inputs[i].parentNode.removeChild(inputs[i]);
   }
