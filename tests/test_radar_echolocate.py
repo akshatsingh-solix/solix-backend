@@ -61,25 +61,34 @@ import outbound  # noqa: E402
 import radar_collectors as rc  # noqa: E402
 import radar_research  # noqa: E402
 
+# Signal dates relative to today: account scores decay with age, so fixed dates made the gate tests fail once they
+# were a couple of months old.
+from datetime import datetime, timedelta, timezone  # noqa: E402
+
+
+def _days_ago(n: int, fmt: str = "%Y-%m-%d") -> str:
+    return (datetime.now(timezone.utc) - timedelta(days=n)).strftime(fmt)
+
+
 RADAR = {
-    "generated": "2026-10-16 15:39",
+    "generated": _days_ago(1, "%Y-%m-%d %H:%M"),
     "accounts": [{"Company": "Acme Mutual Insurance", "Lead Strength": "Strong"}, {"Company": "Globex Bank", "Lead Strength": "Medium"}],
     "jobs": [
         {"Company": "Acme Mutual Insurance", "Account Strength": "Strong", "Lead Strength": "Strong", "Competitor Product": "OpenText Documentum", "Job Title": "ECM Platform Engineer",
-         "Location": "Hartford, CT", "State": "Connecticut", "Country": "United States", "Date": "2026-10-10", "Owner": "", "Status": "New",
+         "Location": "Hartford, CT", "State": "Connecticut", "Country": "United States", "Date": _days_ago(7), "Owner": "", "Status": "New",
          "Posting URL": "https://jobs.example.test/1", "Matching Sentence": "Administer OpenText Documentum D2 and xPlore."},
         {"Company": "Acme Mutual Insurance", "Account Strength": "Strong", "Lead Strength": "Medium", "Competitor Product": "Informatica IDMC", "Job Title": "Director, Data Integration",
-         "Location": "Hartford, CT", "State": "Connecticut", "Country": "United States", "Date": "2026-10-11", "Owner": "", "Status": "New",
+         "Location": "Hartford, CT", "State": "Connecticut", "Country": "United States", "Date": _days_ago(6), "Owner": "", "Status": "New",
          "Posting URL": "https://jobs.example.test/2", "Matching Sentence": "Own the Informatica IDMC roadmap."},
         {"Company": "Globex Bank", "Account Strength": "Medium", "Lead Strength": "Medium", "Competitor Product": "Smarsh", "Job Title": "Manager, Surveillance",
-         "Location": "San Jose, CA", "State": "California", "Country": "United States", "Date": "2026-10-05", "Owner": "Pat Rep", "Status": "Contacted",
+         "Location": "San Jose, CA", "State": "California", "Country": "United States", "Date": _days_ago(12), "Owner": "Pat Rep", "Status": "Contacted",
          "Posting URL": "https://jobs.example.test/3", "Matching Sentence": "Experience with Smarsh archiving."},
     ],
     "problems": [], "linkedin": [], "dns": [],
     "research": [{
-        "Company": "Acme Mutual Insurance", "Score": 7, "Verdict": "Ready for Outreach", "Date": "2026-10-16", "Headline": "Acme is consolidating content platforms.",
+        "Company": "Acme Mutual Insurance", "Score": 7, "Verdict": "Ready for Outreach", "Date": _days_ago(1), "Headline": "Acme is consolidating content platforms.",
         "Summary": "Acme is hiring to run its content platform [1].", "Trigger": "New platform team [1].",
-        "Evidence": [{"Title": "Job posting", "URL": "https://jobs.example.test/1", "Date": "2026-10-10"}], "Why Solix Wins": "One archive [1].",
+        "Evidence": [{"Title": "Job posting", "URL": "https://jobs.example.test/1", "Date": _days_ago(7)}], "Why Solix Wins": "One archive [1].",
         "Contacts": [{"Name": "Jordan Example", "Title": "Chief Information Officer", "LinkedIn URL": ""}],
         "First Touch": {"Subject": "After the consolidation", "Body": "Hi {first name},\n\nTeams consolidating platforms often keep old systems only for their records.\n\nBest,\n{rep name}"},
         "Gaps": "Confirm sponsor.", "Brief Path": "research/acme.md"}],
@@ -503,7 +512,7 @@ def test_collector_saves_in_bulk_links_and_is_idempotent(client, monkeypatch):
     async def postings(client_, target):
         return [{"company": "Initrode Corp", "domain": "initrode.example", "type": "competitor_job", "source": "greenhouse", "source_ref": f"gh-{i}",
                  "title": "ECM Engineer", "role_title": "ECM Engineer", "role_strength": "Strong", "competitor_key": "opentext-documentum",
-                 "competitor_product": "OpenText Documentum", "country": "United States", "posted_at": "2026-10-15"} for i in range(3)]
+                 "competitor_product": "OpenText Documentum", "country": "United States", "posted_at": _days_ago(2)} for i in range(3)]
 
     async def tenders(client_, settings):
         return [{"company": "Ministry of Records", "type": "tender", "source": "ted", "source_ref": "ted-1", "title": "Records archive", "public_sector": True, "country": "France"}]

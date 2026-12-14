@@ -358,3 +358,35 @@ def test_sandbox_browsing_is_test_traffic(app):
     live = {"visitor_id": "vis-prospect-01", "session_id": "s2", "context": {"site": "www.solix.com"}, "events": [{"type": "page_view", "path": "/products/data-ask/"}]}
     anon.post("/api/track", content=dumps(live), headers={"Content-Type": "text/plain", "X-Forwarded-For": "198.51.100.79"})
     assert not run(db.visitors.find_one({"id": "vis-prospect-01"})).get("internal")
+
+
+# --- privacy: data minimisation, Global Privacy Control, retention -------------------------------------------------
+
+def test_referrer_keeps_only_site_and_path_and_gpc_skips_the_network_lookup(app, monkeypatch):
+    _, db = app
+    import radar_visitors
+    calls = []
+    monkeypatch.setattr(radar_visitors, "schedule", lambda *a, **k: calls.append(a))
+    anon = TestClient(app[0].app)
+    dumps = __import__("json").dumps
+    beacon = {"visitor_id": "vis-gpc-000001", "session_id": "g1", "events": [{"type": "page_view", "path": "/products/data-ask/"}],
+              "context": {"site": "www.solix.com", "gpc": 1, "referrer": "https://mail.example/read?email=jane%40corp.example#x"}}
+    anon.post("/api/track", content=dumps(beacon), headers={"Content-Type": "text/plain", "X-Forwarded-For": "198.51.100.90"})
+    v = run(db.visitors.find_one({"id": "vis-gpc-000001"}))
+    assert v["first_touch"]["referrer"] == "https://mail.example/read" and calls == []
+    beacon.update(visitor_id="vis-nogpc-00001", context={"site": "www.solix.com"})
+    anon.post("/api/track", content=dumps(beacon), headers={"Content-Type": "text/plain", "X-Forwarded-For": "198.51.100.91"})
+    assert len(calls) == 1
+
+
+def test_anonymous_profiles_are_purged_after_13_months_but_leads_keep_theirs(app):
+    _, db = app
+    from intent import purge_anonymous_visitors
+    old = "2025-01-01T00:00:00+00:00"
+    run(db.visitors.insert_many([{"id": "vis-old-anon01", "lead_id": None, "last_seen": old},
+                                 {"id": "vis-old-lead01", "lead_id": "lead-x", "last_seen": old},
+                                 {"id": "vis-recent-001", "lead_id": None, "last_seen": "2099-01-01T00:00:00+00:00"}]))
+    run(db.events.insert_one({"id": "ev-old", "visitor_id": "vis-old-anon01", "type": "page_view"}))
+    assert run(purge_anonymous_visitors()) >= 1
+    assert run(db.visitors.find_one({"id": "vis-old-anon01"})) is None and run(db.events.find_one({"id": "ev-old"})) is None
+    assert run(db.visitors.find_one({"id": "vis-old-lead01"})) and run(db.visitors.find_one({"id": "vis-recent-001"}))

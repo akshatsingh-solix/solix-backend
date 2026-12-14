@@ -13,7 +13,7 @@ import logging
 import time
 import uuid
 from collections import defaultdict, deque
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request, Response
@@ -68,7 +68,9 @@ def _touch(ctx: dict, landing: Optional[str]) -> dict:
     return {
         "utm_source": _s(ctx.get("utm_source"), 80), "utm_medium": _s(ctx.get("utm_medium"), 80),
         "utm_campaign": _s(ctx.get("utm_campaign"), 120), "utm_term": _s(ctx.get("utm_term"), 120),
-        "utm_content": _s(ctx.get("utm_content"), 120), "referrer": _s(ctx.get("referrer"), 300),
+        "utm_content": _s(ctx.get("utm_content"), 120),
+        # Only the referring site and path: a query string can carry personal data (older tags sent the full URL).
+        "referrer": _s(str(ctx.get("referrer") or "").split("?", 1)[0].split("#", 1)[0], 300),
         "landing": _s(landing or ctx.get("landing"), 300), "at": now_iso(),
     }
 
@@ -103,9 +105,11 @@ async def track(request: Request):
     except Exception:  # noqa: BLE001 - never affects tracking
         logger.exception("internal traffic check failed")
     visitor = await ingest(vid, sid or "none", events[:MAX_EVENTS], ctx, internal=internal)
-    try:  # which organisation's network this consenting visitor is on (Radar "visit" signal); the address is never stored
+    try:  # which organisation's network this consenting visitor is on (Radar "visit" signal); the address is never stored.
+        # Not for a visitor whose browser sends Global Privacy Control: the lookup uses third-party providers.
         import radar_visitors
-        radar_visitors.schedule(vid, ip, visitor.get("org_checked_at"))
+        if ctx.get("gpc") not in (True, 1, "1", "true"):
+            radar_visitors.schedule(vid, ip, visitor.get("org_checked_at"))
     except Exception:  # noqa: BLE001 - never affects tracking
         logger.exception("visitor identification could not start")
     return Response(status_code=204)
@@ -328,6 +332,22 @@ async def record_submission(sub: dict, *, visitor_id: Optional[str] = None, topi
             "primary_product": result.get("primary_product"), "lead_score": result.get("score"),
         }})
     return result
+
+
+ANONYMOUS_VISITOR_DAYS = 395  # 13 months, the lifetime of the tag's visitor id
+
+
+async def purge_anonymous_visitors(days: int = ANONYMOUS_VISITOR_DAYS) -> int:
+    """Delete browsing profiles that never became a lead and haven't been seen for `days` (their events expire
+    after 180 days on their own). A lead's browsing stays with the lead and goes with it on erasure."""
+    cut = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+    stale = [v["id"] async for v in db.visitors.find({"lead_id": None, "last_seen": {"$lt": cut}}, {"_id": 0, "id": 1}).limit(20000)]
+    for i in range(0, len(stale), 500):
+        await db.events.delete_many({"visitor_id": {"$in": stale[i:i + 500]}})
+        await db.visitors.delete_many({"id": {"$in": stale[i:i + 500]}})
+    if stale:
+        logger.info("purged %d anonymous visitor profiles not seen for %d days", len(stale), days)
+    return len(stale)
 
 
 async def rescore_all(limit: int = 5000) -> int:

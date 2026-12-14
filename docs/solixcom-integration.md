@@ -37,7 +37,7 @@ interprets behaviour, and maps each lead to a product line by intent.
 |---|---|---|
 | Platform | WordPress 7.1.5, Vantage child theme, WP Rocket (with RocketCDN), Apache on Amazon Linux | The plugin route works; WP Rocket doesn't cache POSTs. |
 | Consent | **CookieYes**, GDPR mode, with categories Necessary, Functional, Analytics, Performance, Advertisement, Uncategorised. It sends Google Consent Mode v2 (all denied by default) and a `cookie_consent_update` dataLayer event. | MarkHub reads `getCkyConsent().categories.analytics` and listens for `cookieyes_consent_update`. |
-| ⚠ Trackers before consent | With consent still "no", these were already running or had set cookies: Yandex Metrika (`_ym_uid`), Salesloft Scout (`sliguid`), factors.ai (`_fuid`), GetSiteControl, Clarity, LinkedIn Insight, Google Ads remarketing and lijit. | **A GDPR exposure that exists today, unrelated to MarkHub.** Fix in §5 W4. |
+| ⚠ Trackers before consent (re-checked 14 Dec 2026) | Hard-coded in the page and started by WP Rocket's "delay JavaScript" on the first interaction (which can be the click on Reject), not by consent: Google Ads gtag (AW-766123600), Yandex Metrika, Microsoft Clarity, LinkedIn Insight, Salesloft Scout, GetSiteControl and **leadsy.ai** (B2B visitor identification). CookieYes itself loads through GTM, so it can't block them. Earlier (26 Nov), with consent still "no", these were already running or had set cookies: Yandex Metrika (`_ym_uid`), Salesloft Scout (`sliguid`), factors.ai (`_fuid`), GetSiteControl, Clarity, LinkedIn Insight, Google Ads remarketing and lijit. | **A GDPR exposure that exists today, unrelated to MarkHub.** Fix in §5 W4. |
 | Tag manager | GTM-53944LZ, plus hard-coded gtag (AW-766123600) and legacy `analytics.js` (Universal Analytics, which stopped processing data in 2023–24) | MarkHub is one more GTM tag. Remove `analytics.js`. |
 | Forms | 9 forms. Two post back to their own page (full-page posts). The other seven post by jQuery AJAX to `templates/ajax-*.php` with the fields nested under a key (table below). | The plugin handles both kinds. The AJAX handlers must load WordPress (§5 W2). |
 | ⚠ Gated assets | Every resource exists three times: `/resources/<kind>/<slug>/` (open page), `/resources/lg/<kind>/<slug>/` (form) and `/documents/<kind>/<slug>.pdf`. **The open pages link the PDF directly**, so the form is optional. | Leads from gating are undercounted. Fix in §5 W7. |
@@ -74,6 +74,19 @@ interprets behaviour, and maps each lead to a product line by intent.
 - **What it tracks:** sessions, page and resource views, 45 seconds of engaged reading, 75% scroll depth, demo, contact
   and trial clicks, form views, and PDF downloads (recorded against the file's own path, so they map to a product).
 - **Staff:** opening any page with `?solix_internal=1` marks that browser as internal, so it's left out of every metric.
+  This is the only item written before consent: the staff member sets it on purpose, and it identifies no one.
+- **Privacy by design (December 2026):**
+  - Nothing is written to the browser before Analytics is accepted. The landing page, referrer and UTM values are held
+    in memory until then.
+  - The visitor id is renewed after 13 months (CNIL's limit for analytics identifiers). It's stored as `<id>.<date>`.
+  - Withdrawing consent erases `markhub_vid`, `markhub_session` and `markhub_touch`, and removes the hidden form field.
+  - Referrers are reduced to site and path: a query string can carry personal data. The server strips it too.
+  - **Global Privacy Control:** a GPC browser's network is never looked up with the third-party IP providers
+    (radar_visitors). First-party analytics still follows the visitor's CookieYes choice.
+  - IP addresses are never stored. Anonymous browsing profiles (no lead) are deleted 13 months after their last visit.
+    Events expire after 180 days.
+  - Erasure (`POST /api/admin/compliance/erasure`, Admin › Compliance) removes a person's submissions, lead, browsing
+    profile and events, and keeps only a hash so they aren't re-added.
 - **Size:** about 10 KB minified, loaded `async`, so it never blocks rendering.
 - **Verified** in a browser against the live CookieYes banner: nothing before consent; events after acceptance;
   identifier removed after withdrawal.
