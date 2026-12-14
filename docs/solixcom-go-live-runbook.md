@@ -9,7 +9,7 @@ Nothing on the live site changes until every gate for that step is green.
 
 | # | Gate | Owner | Needed before |
 |---|---|---|---|
-| G1 | Merge pull request #54 (MarkHub server: sandbox handling, consent hardening). Merging deploys it to Render. | MarkHub owner | Sandbox test |
+| G1 | Merge pull request #55 (consent hardening, 13-month retention). Merging deploys it to Render. Sandbox handling (#54) is already live. | MarkHub owner | Publishing the tracking tag |
 | G2 | Intake key (`WP_INTAKE_SECRET`) shared with the website manager through the password manager, never by email | MarkHub owner | Sandbox test |
 | G3 | Solix email domains and office/VPN IP ranges added in MarkHub › Settings › Internal traffic (admin login) | MarkHub owner | Sandbox test |
 | G4 | Hosting upgraded: a paid Render instance (no sleep, more CPU) and a paid MongoDB Atlas tier, or the move to Solix's AWS. The free database (512 MB) fills within weeks of live tracking, and then form copies fail too. | MarkHub owner / DevOps | Publishing the tracking tag |
@@ -17,8 +17,8 @@ Nothing on the live site changes until every gate for that step is green.
 | G6 | CookieYes Analytics category text and storage declarations updated (§5.1, §5.2) | Marketing ops | Publishing the tracking tag |
 | G7 | Pre-consent trackers fixed on the site (§5.5) | Website manager / marketing ops | Site-wide compliance (independent of MarkHub, but needed for "compliant at all points") |
 
-The form plugin (production, steps B1–B4) can go live after G1–G3: it sends a copy of what the visitor submitted,
-uses no cookies and is light on the server. The tracking tag (B5–B7) waits for G4–G6.
+The form plugin (production, steps B1–B4) can go live after G2–G3: it sends a copy of what the visitor submitted,
+uses no cookies and is light on the server. The tracking tag (B5–B7) waits for G1 and G4–G6.
 
 ## 2. Phase A: sandbox (http://100.59.114.135/solix.com/)
 
@@ -57,7 +57,7 @@ that's the site's existing behaviour.
 | B2 | Same handler check as A4 on the live theme. | |
 | B3 | Open `https://www.solix.com/?solix_internal=1` once in each browser used for testing. | |
 | B4 | Tick Forward submissions. Submit each form once with an internal address. | Digiprise and the usual emails got each one exactly once; log says `sent`; MarkHub shows them as internal (Internal › Only) |
-| B5 | *(after G4–G6)* GTM: Custom HTML tag, trigger **All Pages**, no consent trigger (the tag checks CookieYes itself): `<script src="https://solix-backend-mf5w.onrender.com/api/markhub.js" async></script>`. Preview first, then publish as a named version. | §4 checks on the live site |
+| B5 | *(after G1, G4–G6)* GTM: Custom HTML tag, trigger **All Pages**, no consent trigger (the tag checks CookieYes itself): `<script src="https://solix-backend-mf5w.onrender.com/api/markhub.js" async></script>`. Preview first, then publish as a named version. | §4 checks on the live site |
 | B6 | Private window: accept Analytics, read `/products/application-retirement-solution/` for a minute, submit the demo form with an internal address. | The lead (Internal › Only) shows the visit and Application Retirement |
 | B7 | Week 1: daily plugin log and MarkHub Inbox; weekly lead count MarkHub vs Digiprise (minus internal tests). | Counts match |
 
