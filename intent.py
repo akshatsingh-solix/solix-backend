@@ -95,9 +95,11 @@ async def track(request: Request):
     ctx = body.get("context") if isinstance(body.get("context"), dict) else {}
     ip = _client_ip(request)
     internal = None
-    try:  # staff: an internal network, or a browser marked internal (MarkHub sign-in, ?solix_internal=1)
+    try:  # staff: a sandbox copy of the site, an internal network, or a browser marked internal (?solix_internal=1)
         import internal_traffic
-        internal = await internal_traffic.classify(ip=ip, device=ctx.get("internal") in (True, 1, "1", "true"))
+        internal = await internal_traffic.classify(ip=ip, device=ctx.get("internal") in (True, 1, "1", "true"),
+                                                   site=_s(ctx.get("site"), 255) or None,
+                                                   environment="test" if ctx.get("test") in (True, 1, "1", "true") else None)
     except Exception:  # noqa: BLE001 - never affects tracking
         logger.exception("internal traffic check failed")
     visitor = await ingest(vid, sid or "none", events[:MAX_EVENTS], ctx, internal=internal)

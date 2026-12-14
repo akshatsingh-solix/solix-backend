@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MarkHub Connector
  * Description:       Sends www.solix.com form submissions (demo, contact sales, trials, gated downloads, partner, newsletter) to MarkHub, server to server, so every lead lands in the MarkHub inbox, gets scored and is linked to the visitor's browsing.
- * Version:           1.2.0
+ * Version:           1.3.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Solix Technologies
@@ -19,9 +19,16 @@
  *   submissions the handler accepted are forwarded: an HTTP error, or an AJAX reply of {"result": 0}, is skipped.
  * - The MarkHub tag adds a hidden "markhub_visitor_id" field to forms once the visitor has accepted analytics cookies
  *   in the CookieYes banner; it is passed on so MarkHub can link the lead to their browsing.
+ * - The copy is sent after the visitor's page has been answered (PHP-FPM or LiteSpeed). Under Apache mod_php,
+ *   which can't finish a response early, it is queued instead and sent by wp-cron about a minute later.
  * - If MarkHub can't be reached, the lead is queued and retried every five minutes (wp-cron) for a week.
  *   Settings > MarkHub shows the last forwards and tests the connection.
  * - More forms: the "markhub_connector_forms" filter (see markhub_connector_forms()).
+ * - Sandbox / staging: on any address other than www.solix.com (or solix.com) the plugin reports itself as
+ *   "sandbox", and MarkHub stores those submissions flagged as test traffic: visible under the Internal "Only" view,
+ *   never counted as leads, never alerted or sent on. Override with define('MARKHUB_ENVIRONMENT', 'production')
+ *   or 'staging' in wp-config.php. A WordPress installed in a sub-folder (http://10.0.0.5/solix.com/) is handled:
+ *   page paths are sent relative to the install, so product mapping works the same as on the live site.
  */
 
 if (!defined('ABSPATH')) {
@@ -44,6 +51,30 @@ function markhub_connector_settings()
         'key' => defined('MARKHUB_INTAKE_KEY') ? MARKHUB_INTAKE_KEY : (isset($o['key']) ? $o['key'] : ''),
         'enabled' => defined('MARKHUB_ENABLED') ? (bool) MARKHUB_ENABLED : !empty($o['enabled']),
     );
+}
+
+/** The hosts that are the live site. Anything else is a sandbox or staging copy unless MARKHUB_ENVIRONMENT says so. */
+const MARKHUB_PRODUCTION_HOSTS = array('www.solix.com', 'solix.com');
+
+/** "production" on the live site, otherwise "sandbox" (or whatever MARKHUB_ENVIRONMENT says). */
+function markhub_connector_environment()
+{
+    if (defined('MARKHUB_ENVIRONMENT') && is_string(MARKHUB_ENVIRONMENT) && MARKHUB_ENVIRONMENT !== '') {
+        return strtolower(substr(preg_replace('/[^A-Za-z0-9_-]/', '', MARKHUB_ENVIRONMENT), 0, 20));
+    }
+    $host = strtolower((string) parse_url(home_url(), PHP_URL_HOST));
+    return in_array($host, MARKHUB_PRODUCTION_HOSTS, true) ? 'production' : 'sandbox';
+}
+
+/** A page URL's path relative to this WordPress install: /solix.com/products/x/ -> /products/x/ in a sub-folder install. */
+function markhub_connector_site_path($url)
+{
+    $path = (string) parse_url($url, PHP_URL_PATH);
+    $base = rtrim((string) parse_url(home_url('/'), PHP_URL_PATH), '/');
+    if ($base !== '' && ($path === $base || strpos($path, $base . '/') === 0)) {
+        $path = substr($path, strlen($base));
+    }
+    return $path === '' ? '/' : $path;
 }
 
 /**
@@ -261,8 +292,10 @@ function markhub_connector_payload(array $fields, $form_id)
         $page = $scheme . $host . $uri;
     }
     $p['source_page'] = mb_substr(strtok($page, '?'), 0, 300);
+    $p['page_path'] = mb_substr(markhub_connector_site_path($p['source_page']), 0, 300);
+    $p['environment'] = markhub_connector_environment();
     if ($form['type'] === 'download') {
-        $path = trim((string) parse_url($p['source_page'], PHP_URL_PATH), '/');
+        $path = trim($p['page_path'], '/');
         $slug = $path === '' ? '' : basename($path);
         if ($slug !== '') {
             $p['resource_slug'] = mb_substr(sanitize_title($slug), 0, 120);
@@ -368,8 +401,9 @@ function markhub_connector_enqueue(array $payload)
         $q = array_slice($q, -MARKHUB_QUEUE_MAX);
     }
     update_option(MARKHUB_QUEUE, $q, false);
+    // First try about a minute from now (wp-cron runs on the next page view after that), then every five minutes.
     if (!wp_next_scheduled(MARKHUB_CRON)) {
-        wp_schedule_event(time() + 300, 'markhub_five_minutes', MARKHUB_CRON);
+        wp_schedule_event(time() + 60, 'markhub_five_minutes', MARKHUB_CRON);
     }
 }
 
@@ -573,6 +607,11 @@ function markhub_connector_page()
         <?php if ($notice) : ?><div class="notice notice-info"><p><?php echo esc_html($notice); ?></p></div><?php endif; ?>
         <p>Copies demo, contact, trial, gated-download, partner and newsletter submissions to MarkHub. The site's own
             handling of those forms, its emails and the Digiprise hand-off are unchanged.</p>
+        <?php $env = markhub_connector_environment(); ?>
+        <p><strong>Environment:</strong> <?php echo esc_html($env); ?>
+            <?php if ($env !== 'production') : ?>
+                &mdash; submissions from this site are stored in MarkHub as test traffic (Internal &rsaquo; Only), never as leads.
+            <?php endif; ?></p>
         <form method="post" action="options.php">
             <?php settings_fields('markhub_connector'); ?>
             <table class="form-table" role="presentation">

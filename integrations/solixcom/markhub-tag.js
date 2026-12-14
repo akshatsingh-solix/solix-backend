@@ -12,7 +12,14 @@
  * Adds a hidden "markhub_visitor_id" field to every form, so the WordPress plugin can link the submission to the
  * visitor's browsing. ?solix_internal=1 marks this browser as Solix staff (kept out of every metric).
  *
- * Optional settings, before this script loads: window.markhubConfig = { api: "https://...", ownBanner: false }
+ * Sandbox / staging copies (an IP-address host, localhost, or a host named sandbox/staging/dev/test/uat/qa/preview):
+ * MarkHub flags their traffic as test traffic, never as prospects. A WordPress installed in a sub-folder
+ * (http://10.0.0.5/solix.com/) is detected from its REST API link, and paths are sent relative to it, so product
+ * mapping works as on the live site. If CookieYes doesn't load on such a copy, the tag shows its own small consent
+ * banner there (never on the live site), so tracking can still be tested.
+ *
+ * Optional settings, before this script loads:
+ *   window.markhubConfig = { api: "https://...", ownBanner: false, basePath: "/solix.com", testSite: false }
  */
 (function () {
   "use strict";
@@ -28,6 +35,25 @@
   var TOUCH_KEY = "markhub_touch";
   var INTERNAL_KEY = "markhub_internal";
   var SESSION_IDLE_MS = 30 * 60 * 1000;
+
+  // --- sandbox / sub-folder installs -------------------------------------------------------------------------------
+  var TEST_HOST_RX = /(^|[.-])(sandbox|staging|stage|stg|dev|test|uat|qa|preview|local)([.-]|\d|$)/i;
+  var testSite = cfg.testSite === true || location.hostname === "localhost" || /^[\d.]+$|:/.test(location.hostname) ||
+    TEST_HOST_RX.test(location.hostname);
+  // WordPress in a sub-folder: <link rel="https://api.w.org/" href="http://10.0.0.5/solix.com/wp-json/"> gives "/solix.com".
+  var BASE = (function () {
+    if (typeof cfg.basePath === "string") return cfg.basePath.replace(/\/+$/, "");
+    try {
+      var l = document.querySelector('link[rel="https://api.w.org/"]');
+      if (l && l.href) return new URL(l.href, location.href).pathname.replace(/\/wp-json\/?$/, "").replace(/\/+$/, "");
+    } catch (e) { /* no base */ }
+    return "";
+  })();
+  function sitePath(p) {
+    p = p || "/";
+    if (BASE && (p === BASE || p.indexOf(BASE + "/") === 0)) p = p.slice(BASE.length) || "/";
+    return p;
+  }
   var FLUSH_MS = 4000;
 
   // --- storage that never throws (private windows, blocked storage) ---------------------------------------------
@@ -145,7 +171,7 @@
     var t = null;
     try { t = JSON.parse(get("sessionStorage", TOUCH_KEY) || "null"); } catch (e) { t = null; }
     if (t) return t;
-    t = { landing: location.pathname, referrer: document.referrer && document.referrer.indexOf(location.host) === -1 ? document.referrer.slice(0, 300) : "" };
+    t = { landing: sitePath(location.pathname), referrer: document.referrer && document.referrer.indexOf(location.host) === -1 ? document.referrer.slice(0, 300) : "" };
     var p = new URLSearchParams(location.search);
     ["utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content"].forEach(function (k) { if (p.get(k)) t[k] = p.get(k).slice(0, 120); });
     set("sessionStorage", TOUCH_KEY, JSON.stringify(t));
@@ -163,6 +189,7 @@
     for (var k in touch) if (touch[k]) c[k] = touch[k];
     c.lang = (document.documentElement.lang || "en").slice(0, 8);
     c.site = location.host;
+    if (testSite) c.test = 1;
     if (get("localStorage", INTERNAL_KEY) === "1") c.internal = 1;
     return c;
   }
@@ -188,7 +215,7 @@
 
   function track(type, meta, path) {
     if (!granted()) return;
-    var ev = { type: type, path: path || location.pathname };
+    var ev = { type: type, path: path || sitePath(location.pathname) };
     if (meta) ev.meta = meta;
     queue.push(ev);
     if (!timer) timer = setTimeout(function () { timer = null; flush(true); }, FLUSH_MS);
@@ -258,7 +285,7 @@
     started = true;
     session = sessionId();
     if (session.fresh) track("session_start");
-    track(/^\/resources\//.test(location.pathname) ? "resource_view" : "page_view", { title: (document.title || "").slice(0, 150) });
+    track(/^\/resources\//.test(sitePath(location.pathname)) ? "resource_view" : "page_view", { title: (document.title || "").slice(0, 150) });
     stampForms();
     if (wired) return; // consent withdrawn and given again: the listeners below are already in place
     wired = true;
@@ -273,7 +300,7 @@
       else if (/\.pdf(\?|#|$)/i.test(href)) {
         // The file's own path (/documents/<kind>/<slug>.pdf) is what the page map knows the product of.
         var filePath = "";
-        try { filePath = new URL(href, location.href).pathname; } catch (err) { filePath = ""; }
+        try { filePath = sitePath(new URL(href, location.href).pathname); } catch (err) { filePath = ""; }
         track("resource_download", { file: href.slice(0, 150) }, filePath || undefined);
       }
     }, true);
@@ -320,6 +347,8 @@
     stampInternal();
     document.addEventListener("submit", stampInternal, true);
     document.addEventListener("click", stampInternal, true); // AJAX forms are sent from a button click, not a submit
+    // A sandbox without CookieYes where the visitor already answered MarkHub's own banner: no 10-second wait.
+    if (cfg.ownBanner !== true && testSite && get("localStorage", CONSENT_KEY) && !cookieYes()) { useOwnBanner(); return; }
     if (cfg.ownBanner !== true) {
       // CookieYes loads asynchronously: its cookie or API is usually there at once, otherwise wait for it.
       if (cookieYes() || typeof window.getCkyConsent === "function") { useCookieYes(); return; }
@@ -328,12 +357,17 @@
         tries++;
         if (cookieYes() || typeof window.getCkyConsent === "function" || tries > 40) {
           clearInterval(wait);
-          useCookieYes(); // no consent tool after 10s: nothing is tracked (granted() stays false)
+          if (tries > 40 && testSite && !cookieYes()) { useOwnBanner(); return; } // a sandbox without CookieYes
+          useCookieYes(); // no consent tool after 10s on the live site: nothing is tracked (granted() stays false)
         }
       }, 250);
       document.addEventListener("cookieyes_banner_load", function () { if (!cmp) { clearInterval(wait); useCookieYes(); } });
       return;
     }
+    useOwnBanner();
+  }
+
+  function useOwnBanner() {
     var c = consent();
     if (c) announce(c);
     if (c === "all") start();
