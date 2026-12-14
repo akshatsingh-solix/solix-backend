@@ -129,7 +129,7 @@ Owners: **W** = web/WordPress team, **M** = marketing ops (GTM, CookieYes), **L*
 
 | # | Owner | Change | Required? |
 |---|---|---|---|
-| W1 | W | Install **MarkHub Connector 1.1**. Configure it in `wp-config.php`: `define('MARKHUB_API_URL', 'https://<markhub-api-host>'); define('MARKHUB_INTAKE_KEY', '<WP_INTAKE_SECRET>');`. Enable forwarding only after testing (§7). | Yes |
+| W1 | W | Install **MarkHub Connector 1.3**. Configure it in `wp-config.php`: `define('MARKHUB_API_URL', 'https://<markhub-api-host>'); define('MARKHUB_INTAKE_KEY', '<WP_INTAKE_SECRET>');`. Enable forwarding only after testing (§7). | Yes |
 | W2 | W | Check that every `wp-content/themes/vantage-child/templates/ajax-*.php` handler loads WordPress (`require ... wp-load.php`). If one doesn't, add one line after its successful save, e.g. `do_action('markhub_capture', 'contact-sales', $_POST['contact_us']);`. The form ids are in §3. | Yes |
 | W3 | W | If the server limits outbound traffic, allow HTTPS to the MarkHub API host. If a WAF (Wordfence, AWS WAF) protects `/wp-json/`, allow MarkHub's fixed egress IP (§6) to read it. | If applicable |
 | M1 | M | GTM: add a **Custom HTML** tag on **All Pages**: `<script src="https://<markhub-api-host>/api/markhub.js" async></script>`. Check it in Preview mode first. No consent trigger is needed, because the tag checks CookieYes itself. | Yes |
@@ -138,6 +138,28 @@ Owners: **W** = web/WordPress team, **M** = marketing ops (GTM, CookieYes), **L*
 | W5 | W | Remove the legacy `analytics.js` (Universal Analytics). Move the AI agent widget off `uat-cdn.nextlevel.ai`. | Advised |
 | L1 | L | Privacy policy: name MarkHub (first-party analytics and lead scoring, hosted on Solix's AWS) and the purposes. Record MarkHub in the processing register. | Yes |
 | W7 | W | Real gating, if wanted: serve `/documents/*.pdf` only through a signed link issued after the form, or stop linking the PDF from the open pages. | Business decision |
+
+## 5a. Sandbox and staging copies (plugin 1.3, December 2026)
+
+A copy of solix.com can be used for testing without touching MarkHub's numbers. Supported: an IP-address host, a
+sub-folder install (`http://100.59.114.135/solix.com/`), plain HTTP, and any host named sandbox, staging, dev, test,
+uat, qa or preview (`MARKHUB_TEST_SITES` adds others, comma-separated).
+
+- **Forms.** The plugin reports `environment: "sandbox"` on any host but `www.solix.com` / `solix.com`
+  (`MARKHUB_ENVIRONMENT` overrides it). MarkHub stores the submission flagged internal with the reason **Sandbox or
+  test site**, so it shows only under the header's Internal › Only view and never alerts, scores into dashboards or
+  reaches the Radar or outbound. Older plugins are caught by the form page's address.
+- **Paths.** The plugin sends `page_path` relative to the WordPress install, and the tag reads the install's base
+  path from its REST API link, so `/solix.com/products/x/` maps like `/products/x/` on the live site.
+- **Tracking.** The tag flags a sandbox's beacons (`context.test`, and the host itself) the same way. CookieYes is
+  licensed per domain and usually doesn't load on a sandbox; there, and only there, the tag shows its own small
+  consent banner after 10 seconds so tracking can still be tested.
+- **Loading the tag on the sandbox.** If the sandbox runs the same GTM container (GTM-53944LZ), test with GTM
+  **Preview** pointed at the sandbox URL and do **not** publish until production; publishing puts the tag on the
+  live site. Or add the `<script>` line directly to the sandbox theme's header.
+- **Checked** on WordPress 6.9 installed in a sub-folder at an IP address (SQLite, PHP 8.3), with a stand-in theme
+  whose AJAX handler loads `wp-load.php` like solix.com's: consent, browsing, an AJAX form, a refused AJAX form
+  (not forwarded) and a full-page form, against the real MarkHub API.
 
 ## 6. Hosting MarkHub on Solix's AWS
 

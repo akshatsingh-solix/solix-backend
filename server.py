@@ -98,6 +98,12 @@ class WordPressSubmission(SubmissionCreate):
     form: Optional[str] = Field(default=None, max_length=60)
     # Sent from a browser staff marked with ?solix_internal=1 on www.solix.com.
     internal_device: bool = False
+    # Plugin 1.3+: "production" on www.solix.com, "sandbox" (or staging, ...) on a test copy. A test copy's forms are
+    # stored flagged as internal, so they never count as leads.
+    environment: Optional[str] = Field(default=None, max_length=20)
+    # Plugin 1.3+: the form page's path relative to the WordPress install, e.g. /products/request-demo/ for a sandbox
+    # at http://10.0.0.5/solix.com/products/request-demo/, so the product line still resolves.
+    page_path: Optional[str] = Field(default=None, max_length=300)
 
 
 def _wordpress_key(request: Request) -> None:
@@ -114,18 +120,22 @@ def _wordpress_key(request: Request) -> None:
                  dependencies=[Depends(_wordpress_key)])
 async def wordpress_submission(payload: WordPressSubmission, request: Request, background: BackgroundTasks):
     """Forms on www.solix.com, forwarded server-to-server by the MarkHub Connector WordPress plugin."""
-    base = SubmissionCreate(**payload.model_dump(exclude={"client_ip", "form", "internal_device"}))
+    base = SubmissionCreate(**payload.model_dump(exclude={"client_ip", "form", "internal_device", "environment", "page_path"}))
     # The product line: what they said they want, then the page or asset the form was on (the solix.com page map).
     import site_map
-    derived = site_map.lead_topics(payload.source_page or "", payload.interest or "", payload.resource_slug or "")
+    page = payload.page_path if (payload.page_path or "").startswith("/") else (payload.source_page or "")
+    derived = site_map.lead_topics(page, payload.interest or "", payload.resource_slug or "")
     if derived:
         base.topics = list(dict.fromkeys([*(base.topics or []), *derived]))[:10]
+    extra = {k: v for k, v in (("form", payload.form), ("environment", (payload.environment or "").strip().lower() or None)) if v}
     return await _intake(base, request, background, source="solix.com", ip=(payload.client_ip or "").strip() or None,
-                         extra={"form": payload.form} if payload.form else None, device=payload.internal_device)
+                         extra=extra or None, device=payload.internal_device,
+                         site=payload.source_page or None, environment=payload.environment)
 
 
 async def _intake(payload: SubmissionCreate, request: Request, background: BackgroundTasks, *, source: str,
-                  ip: Optional[str], extra: Optional[dict] = None, device: bool = False):
+                  ip: Optional[str], extra: Optional[dict] = None, device: bool = False, site: Optional[str] = None,
+                  environment: Optional[str] = None):
     doc = payload.model_dump(exclude={"visitor_id", "topics"})
     doc["id"] = str(uuid.uuid4())
     doc["created_at"] = now_iso()
@@ -134,7 +144,7 @@ async def _intake(payload: SubmissionCreate, request: Request, background: Backg
         doc.update(extra)
     # Staff testing the forms (internal email, office network, or a browser marked internal) are flagged now, so
     # the sales alert is skipped and no metric counts them.
-    await internal_traffic.stamp(doc, ip=ip or "", visitor_id=payload.visitor_id, device=device)
+    await internal_traffic.stamp(doc, ip=ip or "", visitor_id=payload.visitor_id, device=device, site=site, environment=environment)
     await db.submissions.insert_one(dict(doc))
     # solix.com already alerts sales (Digiprise) and emails the download itself: MarkHub observes those leads without
     # sending a second alert or a second email. WP_INTAKE_ALERTS=1 turns MarkHub's sales alert on for them.

@@ -295,3 +295,66 @@ def test_solixcom_browsing_from_a_marked_browser_is_internal(app):
               "events": [{"type": "page_view", "path": "/products/data-ask/"}]}
     assert anon.post("/api/track", content=__import__("json").dumps(beacon), headers={"Content-Type": "text/plain", "X-Forwarded-For": "198.51.100.77"}).status_code == 204
     assert run(db.visitors.find_one({"id": "vis-staff-0001"}))["internal"] is True
+
+
+# --- sandbox / staging copies of solix.com ---------------------------------------------------------------------------
+
+def test_sandbox_hosts_are_recognised_and_the_live_site_is_not(monkeypatch):
+    import internal_traffic as it
+    monkeypatch.delenv("MARKHUB_TEST_SITES", raising=False)
+    for host in ("http://100.59.114.135/solix.com/products/x/", "100.59.114.135", "localhost:8080", "[2001:db8::1]:443",
+                 "staging.solix.com", "solix-sandbox.example.net", "uat2.solix.com", "dev.solix.com", "wp.local"):
+        assert it.sandbox_reason(host)["kind"] == "test_site", host
+    for host in ("www.solix.com", "https://www.solix.com/products/request-demo/", "solix.com", "akshatsingh-solix.github.io",
+                 "latest.example.com", "devices.example.com", "", None):
+        assert it.sandbox_reason(host) is None, host
+    assert it.sandbox_reason("www.solix.com", "sandbox")["kind"] == "test_site"  # the plugin's word wins
+    assert it.sandbox_reason("cms.example.com", "production") is None
+    monkeypatch.setenv("MARKHUB_TEST_SITES", "cms.example.com")
+    assert it.sandbox_reason("https://cms.example.com/x")["kind"] == "test_site"
+
+
+def test_a_sandbox_form_is_stored_as_test_traffic_with_its_product_line(app, wp):
+    _, db = app
+    _internal_settings(db, enabled=False)  # applies even with the internal-traffic rules switched off
+    r = wp.post(URL, headers={"X-MarkHub-Key": KEY}, json={
+        "type": "demo", "form": "request-demo", "email": "sandbox.tester@gmail.example", "environment": "sandbox",
+        "source_page": "http://100.59.114.135/solix.com/products/application-retirement-solution/",
+        "page_path": "/products/application-retirement-solution/"})
+    assert r.status_code == 201, r.text
+    sub = run(db.submissions.find_one({"email": "sandbox.tester@gmail.example"}))
+    assert sub["internal"] is True and sub["internal_reason"]["kind"] == "test_site" and sub["environment"] == "sandbox"
+    lead = run(db.leads.find_one({"email": "sandbox.tester@gmail.example"}))
+    assert lead["internal"] is True
+    assert any(v > 0 for v in (lead.get("product_scores") or {}).values())  # the sub-folder path still maps
+    _internal_settings(db, enabled=True)
+
+
+def test_an_older_plugin_on_a_sandbox_is_caught_by_its_address(app, wp):
+    _, db = app
+    wp.post(URL, headers={"X-MarkHub-Key": KEY}, json={"type": "contact", "form": "contact-sales", "email": "old.plugin@outlook.example",
+                                                       "source_page": "http://100.59.114.135/solix.com/company/contact-sales/"})
+    assert run(db.submissions.find_one({"email": "old.plugin@outlook.example"}))["internal_reason"]["kind"] == "test_site"
+
+
+def test_live_site_forms_still_count(app, wp):
+    _, db = app
+    wp.post(URL, headers={"X-MarkHub-Key": KEY}, json={"type": "demo", "form": "request-demo", "email": "cio@bigbank.example",
+                                                       "environment": "production", "client_ip": "198.51.100.9",
+                                                       "source_page": "https://www.solix.com/products/request-demo/", "page_path": "/products/request-demo/"})
+    sub = run(db.submissions.find_one({"email": "cio@bigbank.example"}))
+    assert not sub.get("internal") and sub["environment"] == "production"
+
+
+def test_sandbox_browsing_is_test_traffic(app):
+    _, db = app
+    anon = TestClient(app[0].app)
+    dumps = __import__("json").dumps
+    for vid, ctx in (("vis-sandbox-001", {"site": "100.59.114.135"}), ("vis-forced-0001", {"site": "cms.example.com", "test": 1})):
+        beacon = {"visitor_id": vid, "session_id": "s1", "context": ctx, "events": [{"type": "page_view", "path": "/products/data-ask/"}]}
+        assert anon.post("/api/track", content=dumps(beacon), headers={"Content-Type": "text/plain", "X-Forwarded-For": "198.51.100.78"}).status_code == 204
+        v = run(db.visitors.find_one({"id": vid}))
+        assert v["internal"] is True and v["internal_reason"]["kind"] == "test_site", vid
+    live = {"visitor_id": "vis-prospect-01", "session_id": "s2", "context": {"site": "www.solix.com"}, "events": [{"type": "page_view", "path": "/products/data-ask/"}]}
+    anon.post("/api/track", content=dumps(live), headers={"Content-Type": "text/plain", "X-Forwarded-For": "198.51.100.79"})
+    assert not run(db.visitors.find_one({"id": "vis-prospect-01"})).get("internal")

@@ -15,6 +15,9 @@ How a record is recognised (the first rule that matches is kept as the reason):
     device        a browser marked internal: it signed in to MarkHub, or opened the site with ?solix_internal=1
     linked        the same person as an internal record (a lead's browsing, a visitor's chat, a lead's forms)
     manual        marked by hand in MarkHub; a manual "not internal" also wins over every rule
+    test_site     sent from a sandbox, staging or test copy of the site (an IP-address host, localhost, a host with
+                  sandbox/staging/dev/test/uat/qa/preview in its name, MARKHUB_TEST_SITES, or a WordPress plugin
+                  that reports a non-production environment). Applies even when the other rules are switched off.
 
 Each flagged record carries `internal: true` and `internal_reason: {kind, detail, at}`. The flag spreads across
 everything that is the same person: visitor <-> events <-> lead <-> form submissions <-> event registrations <->
@@ -51,6 +54,7 @@ KINDS = {
     "device": "Browser marked internal",
     "linked": "Same person as an internal record",
     "manual": "Marked by hand",
+    "test_site": "Sandbox or test site",
 }
 RULE_KINDS = {"email_domain", "email", "staff"}  # recomputed from the rules on every re-scan
 DEFAULT_DOMAINS = ["solix.com", "solixtechnologies.com"]
@@ -193,6 +197,45 @@ def match_ip(ip: Optional[str], s: dict) -> Optional[dict]:
     return None
 
 
+_TEST_LABEL_RX = re.compile(r"(^|[.-])(sandbox|staging|stage|stg|dev|test|uat|qa|preview|local)([.-]|\d|$)")
+PRODUCTION_ENVIRONMENTS = {"", "production", "prod", "live"}
+
+
+def _host_of(host_or_url: str) -> str:
+    v = (host_or_url or "").strip().lower()
+    if "://" in v:
+        v = v.split("://", 1)[1]
+    v = v.split("/", 1)[0].split("?", 1)[0].rsplit("@", 1)[-1]
+    if v.startswith("["):  # [IPv6]:port
+        return v[1:].split("]", 1)[0]
+    if v.count(":") == 1:
+        v = v.split(":", 1)[0]
+    return v.strip(".")
+
+
+def sandbox_reason(host_or_url: Optional[str], environment: Optional[str] = None) -> Optional[dict]:
+    """Why this activity comes from a sandbox or test copy of the site, or None for the live site.
+
+    A WordPress plugin that reports a non-production environment wins; otherwise the host decides: an IP address,
+    localhost, a name with sandbox/staging/dev/test/uat/qa/preview in it, or one listed in MARKHUB_TEST_SITES."""
+    env = (environment or "").strip().lower()
+    host = _host_of(host_or_url or "")
+    if env not in PRODUCTION_ENVIRONMENTS:
+        return _reason("test_site", f"{env}: {host}" if host else env)
+    if not host:
+        return None
+    import os
+    listed = {_host_of(h) for h in (os.environ.get("MARKHUB_TEST_SITES") or "").split(",") if h.strip()}
+    try:
+        ipaddress.ip_address(host)
+        is_ip = True
+    except ValueError:
+        is_ip = False
+    if is_ip or host == "localhost" or host.endswith(".local") or host in listed or _TEST_LABEL_RX.search(host):
+        return _reason("test_site", host)
+    return None
+
+
 def client_ip(request: Request) -> str:
     """The client address, resolved by client_ip.py (configurable, not the spoofable first entry)."""
     import client_ip as _cip
@@ -235,8 +278,16 @@ async def check_session(session_id: str, *, ip: Optional[str] = None, visitor_id
 
 
 async def classify(*, email: Optional[str] = None, ip: Optional[str] = None, visitor_id: Optional[str] = None,
-                   session_id: Optional[str] = None, device: bool = False) -> Optional[dict]:
-    """Why this activity is internal, or None. Cheap checks first; at most two indexed reads."""
+                   session_id: Optional[str] = None, device: bool = False, site: Optional[str] = None,
+                   environment: Optional[str] = None) -> Optional[dict]:
+    """Why this activity is internal, or None. Cheap checks first; at most two indexed reads.
+
+    A sandbox or test copy of the site (`site`, `environment`) is always internal, even with the rules switched off:
+    its traffic is never a prospect's."""
+    if site or environment:
+        reason = sandbox_reason(site, environment)
+        if reason:
+            return reason
     s = await load_settings()
     if not s["enabled"]:
         return None
@@ -259,10 +310,14 @@ async def classify(*, email: Optional[str] = None, ip: Optional[str] = None, vis
 
 
 async def stamp(doc: dict, *, ip: Optional[str] = None, visitor_id: Optional[str] = None, session_id: Optional[str] = None,
-                device: bool = False) -> dict:
+                device: bool = False, site: Optional[str] = None, environment: Optional[str] = None) -> dict:
     """Flag a new submission or registration (before it is saved), unless its person was cleared by hand."""
     try:
         email = (doc.get("email") or "").lower()
+        sandbox = sandbox_reason(site, environment) if (site or environment) else None
+        if sandbox:  # before the hand-cleared check: a test copy's forms are never real leads
+            doc["internal"], doc["internal_reason"] = True, sandbox
+            return doc
         if email:
             lead = await _db().leads.find_one({"email": email}, {"_id": 0, "internal": 1, "internal_reason": 1})
             if locked_out(lead):
