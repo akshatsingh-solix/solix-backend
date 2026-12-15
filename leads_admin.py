@@ -262,6 +262,9 @@ async def _apply_patch(lead: dict, body: LeadPatch, user: dict) -> dict:
         if notes:
             changes["history"] = ((lead.get("history") or []) + notes)[-50:]
         await db.leads.update_one({"id": lead["id"]}, {"$set": changes})
+        if "owner" in changes:
+            import people
+            await people.record_history([people.history_row("lead", lead, lead.get("owner"), None, changes["owner"], None, "changed by hand", user["email"])])
         cache.bump("reports")
         if "stage" in changes and lead.get("company_id"):
             import radar_service  # a deal stage moves its Radar account forward and sets exclusions

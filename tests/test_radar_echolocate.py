@@ -115,6 +115,8 @@ def run(coro):
 def _company(client, name):
     items = client.get("/api/admin/radar/accounts", params={"q": name}).json()["items"]
     assert items, f"{name} not found"
+    if not items[0].get("employees"):  # the confidence gate needs a known company size; these imported accounts are enterprises
+        run(_mock_db.companies.update_one({"id": items[0]["id"]}, {"$set": {"employees": 12000}}))
     return items[0]
 
 
@@ -427,7 +429,7 @@ def test_bounce_rate_pauses_sending_and_watchdog_reports(client):
 def test_overlapping_runs_send_each_step_and_message_once(client):
     import ops
     run(_mock_db.contacts.insert_one({"id": "race-c", "email": "race@initech.example", "name": "Race Test"}))
-    enr = {"id": "race-e", "contact_id": "race-c", "company_id": None, "sequence_id": "x", "variant": "A", "step_index": 0, "status": "active", "provider": "dry_run",
+    enr = {"id": "race-e", "contact_id": "race-c", "company_id": None, "sequence_id": "x", "variant": "A", "step_index": 0, "status": "active", "provider": "dry_run", "approved_by": "reviewer@example.com",
            "steps": [{"subject": "s1", "body": "b1", "day": 0}, {"subject": "s2", "body": "b2", "day": 3}], "history": []}
     run(_mock_db.enrollments.insert_one(dict(enr)))
     s = run(compliance.outbound_settings())
@@ -490,7 +492,7 @@ def test_live_email_needs_the_server_switch(client, monkeypatch):
     s = {**run(compliance.outbound_settings()), "provider": "smtp"}
     monkeypatch.delenv("OUTBOUND_LIVE_SENDING", raising=False)
     run(_mock_db.enrollments.insert_one({"id": "live-e", "contact_id": "live-c", "company_id": None, "sequence_id": "x", "variant": "A", "step_index": 0,
-                                         "status": "active", "provider": "smtp", "steps": steps, "history": []}))
+                                         "status": "active", "provider": "smtp", "steps": steps, "history": [], "approved_by": "reviewer@example.com"}))
     assert run(outbound.send_step(run(_mock_db.enrollments.find_one({"id": "live-e"}, {"_id": 0})), s)) == "held"
     # Held, not faked: nothing recorded as sent, no progress, and the claim is free for the next run.
     e = run(_mock_db.enrollments.find_one({"id": "live-e"}))
@@ -576,7 +578,7 @@ def test_sales_team_becomes_the_radar_reps_once(client):
     assert run(rs.ensure_sales_team()) is True
     team = run(rs.sales_team())
     assert [m["name"] for m in team] == [n for n, _ in radar_model.SALES_REPS] and len(team) == 14
-    assert {"name": "Bo Deas", "email": "bo.deas@solix.com"} in team and {"name": "Samit Mandal", "email": "samit.mandal@solix.com"} in team
+    assert {"name": "Bo Deas", "email": "bo.deas@solix.com"} in team and {"name": "Samit Mandal", "email": "samit.m@solix.com"} in team
     assert run(_mock_db.settings.find_one({"key": "migrations"}))["sales_team_radar_v1"]["previous_members"] == old
     # Edits made afterwards in Settings are never overwritten.
     client.put("/api/admin/team", json={"members": [*team, {"name": "New Rep", "email": "new.rep@solix.com"}]})
@@ -584,7 +586,7 @@ def test_sales_team_becomes_the_radar_reps_once(client):
     meta = client.get("/api/admin/radar/meta").json()
     assert [m["name"] for m in meta["team"]][:14] == [n for n, _ in radar_model.SALES_REPS]
     assert all(m["email"] != "admin@example.com" for m in meta["team"])  # staff logins aren't sales reps
-    assert meta["rep_patch"]["Bob Wright"] == "Canada" and "United States" in meta["countries"]
+    assert "Canada" in meta["rep_patch"]["Bob Wright"] and "United States" in meta["countries"]
 
 
 def test_search_reaches_job_titles_and_places(client):

@@ -221,7 +221,7 @@ DEFAULT_SEQUENCES = [
 PERSONA_SEQUENCE = {"name": "Persona-led: explore, then buy", "region": "global", "steps": [
     {"day": 0, "subject_a": "{company} and {product}", "subject_b": "A thought for {company}'s {team}",
      "body_a": "Hi {first_name},\n\n{opener}\n\n{explore_cta}\n\nBest,\n{rep_name}",
-     "body_b": "Hi {first_name},\n\n{opener}\n\nIf it helps, here's how it works: {resource_link}\n\nBest,\n{rep_name}"},
+     "body_b": "Hi {first_name},\n\n{opener}\n\nIf it helps, I can send a two-page overview of how it works.\n\nBest,\n{rep_name}"},
     {"day": 4, "subject_a": "Re: {company} and {product}", "subject_b": "Re: A thought for {company}'s {team}",
      "body_a": "Hi {first_name},\n\nA different angle: in {industry}, {team} usually feel it as {pain}. The teams that fix it {outcome} first, then expand from there.\n\nThe short version is here if useful: {resource_link}\n\nBest,\n{rep_name}",
      "body_b": "Hi {first_name},\n\nOne question rather than a pitch: how much of {company}'s estate is kept running only for its records?\n\nIf the answer is \"more than we'd like\", {resource_link} shows how others approached it.\n\nBest,\n{rep_name}"},
@@ -232,6 +232,9 @@ PERSONA_SEQUENCE = {"name": "Persona-led: explore, then buy", "region": "global"
      "body_a": "Hi {first_name},\n\nI'll leave it here. If someone else at {company} owns this, a pointer would be appreciated.\n\nBest,\n{rep_name}",
      "body_b": "Hi {first_name},\n\nLast note from me. If {product} becomes a priority, just reply and I'll pick it up.\n\nBest,\n{rep_name}"},
 ]}
+
+
+OLD_FIRST_B = "Hi {first_name},\n\n{opener}\n\nIf it helps, here's how it works: {resource_link}\n\nBest,\n{rep_name}"
 
 
 def _step_objects():
@@ -246,6 +249,8 @@ async def ensure_default_sequences() -> None:
     if not await _db().sequences.find_one({"name": PERSONA_SEQUENCE["name"]}, {"_id": 1}) and await _db().sequences.count_documents({}) > 0:
         await _db().sequences.insert_one({"id": str(uuid.uuid4()), **PERSONA_SEQUENCE, "active": True, "provider": None, "instantly_campaign_id": None, "ab_winner": None,
                                           "created_by": "system", "created_at": now_iso(), "updated_at": now_iso()})
+    # The shipped first email once carried a link; an unedited copy gets the plain-text version (spec §10).
+    await _db().sequences.update_many({"name": PERSONA_SEQUENCE["name"], "steps.0.body_b": OLD_FIRST_B}, {"$set": {"steps.0.body_b": PERSONA_SEQUENCE["steps"][0]["body_b"]}})
     if await _db().sequences.count_documents({}) == 0:
         for s in DEFAULT_SEQUENCES + [PERSONA_SEQUENCE]:
             await _db().sequences.insert_one({"id": str(uuid.uuid4()), **s, "active": True, "provider": None, "instantly_campaign_id": None, "ab_winner": None,
@@ -506,6 +511,10 @@ async def send_step(enr: dict, settings: dict) -> str:
     import deliverability as dl
     if not await _claim(enr):
         return "skipped"
+    if settings.get("approval_required", True) and not enr.get("approved_by"):
+        # The approval gate has teeth: the sender refuses a draft no named person approved, however it got here.
+        await _set_status(enr, "pending_approval", "system", "Not approved by a person: back to the approval queue", {"claim_until": None})
+        return "held"
     contact = await _db().contacts.find_one({"id": enr["contact_id"]}, {"_id": 0})
     company = await _db().companies.find_one({"id": enr.get("company_id")}, {"_id": 0}) if enr.get("company_id") else None
     if not contact:
@@ -821,6 +830,10 @@ async def promote_to_lead(company: Optional[dict], person: dict, *, reason: str,
         sets.update({"direct_scores": direct, "direct_scored_at": now})
     if not lead.get("owner") and (company or {}).get("owner"):
         sets["owner"] = company["owner"]
+    if not lead.get("bdr"):  # BDR auto-assign: the BDR who supports the account owner on the territory roster
+        bdr = await rs.bdr_for((company or {}).get("owner_name"), sets.get("owner") or lead.get("owner"))
+        if bdr:
+            sets.update({"bdr": bdr["name"], "bdr_email": bdr.get("email")})
     sets["tags"] = sorted(set(lead.get("tags") or []) | {source})
     sets["last_activity_at"] = now
     await _db().leads.update_one({"id": lead["id"]}, {"$set": sets})
@@ -931,11 +944,14 @@ async def handle_reply(contact: dict, text: str, *, source: str, label: Optional
                 await _db().companies.update_one({"id": company["id"]}, {"$set": {"status": target}})
                 rs.companies_changed()
         await ops.notify("replies", f":large_green_circle: {label.title()} reply from {who}. Lead {lead.get('stage', '').upper()}. Owner: {owner or 'unassigned'}.", event="reply_positive")
+        html = (f"<p><b>{escape(who)}</b> replied ({escape(label)}).</p><blockquote>{escape((text or '')[:1500])}</blockquote>"
+                f"<p>Account score {round((company or {}).get('score') or 0)}; signal: {escape(', '.join((company or {}).get('competitors') or []) or 'see Radar')}. "
+                f"Sequence: {escape((enr or {}).get('sequence_name') or '-')} step {(enr or {}).get('step_index') or '-'}.</p><p>Suggested next step: reply within 2 hours and offer two times.</p>")
         if owner:
-            html = (f"<p><b>{escape(who)}</b> replied ({escape(label)}).</p><blockquote>{escape((text or '')[:1500])}</blockquote>"
-                    f"<p>Account score {round((company or {}).get('score') or 0)}; signal: {escape(', '.join((company or {}).get('competitors') or []) or 'see Radar')}. "
-                    f"Sequence: {escape((enr or {}).get('sequence_name') or '-')} step {(enr or {}).get('step_index') or '-'}.</p><p>Suggested next step: reply within 2 hours and offer two times.</p>")
             await ops.enqueue("email", "reply_alert", {"to": owner, "subject": f"[Solix] {label.title()} reply: {who}"[:150], "html": html, "reply_to": contact.get("email")})
+        if lead.get("bdr_email") and lead.get("bdr_email") != owner:  # the BDR on the roster gets the same alert, after the CRM write
+            await ops.enqueue("email", "reply_alert", {"to": lead["bdr_email"], "subject": f"[Solix] {label.title()} reply for {(company or {}).get('owner_name') or 'your AE'}: {who}"[:150],
+                                                       "html": f"<p>You're the BDR on this account.</p>{html}", "reply_to": contact.get("email")}, key=f"bdr-alert:{rec['id']}")
     elif label in ("not_interested", "unsubscribe"):
         await compliance.suppress(contact["email"], "unsubscribed" if label == "unsubscribe" else "not_interested", source=f"reply:{source}", by="echolocate")
         await ops.notify("replies", f"{label.replace('_', ' ').title()} reply from {who}; suppressed.", event="reply_negative")
@@ -1032,11 +1048,40 @@ async def learn() -> dict:
                 continue
             rate = sum(1 for c in with_t if c["status"] in positive) / len(with_t)
             weights[t] = round(max(0.5, min(2.0, rate / overall)) * rm.TYPE_WEIGHTS.get(t, 0.5), 3)
-        await rs.save_radar_settings({"weights": weights})
-        await _db().settings.update_one({"key": "learning"}, {"$set": {"last_run": now_iso(), "outcomes": n, "weights": weights}}, upsert=True)
-        run["counts"]["changed"] = len(weights)
-        await rs.recompute_all()
+        state = await _db().settings.find_one({"key": "learning"}, {"_id": 0}) or {}
+        previous = (await rs.radar_settings()).get("weights") or {}
+        if state.get("auto_apply"):
+            await _apply_weights(weights, previous, n, by="learning (auto-apply on)")
+            run["counts"]["changed"] = len(weights)
+        else:
+            # Spec (scoring-self-learn): a person reviews a weight change before it applies.
+            proposal = {"id": str(uuid.uuid4()), "weights": weights, "previous": previous, "outcomes": n, "at": now_iso(), "status": "pending"}
+            await _db().settings.update_one({"key": "learning"}, {"$set": {"last_run": now_iso(), "outcomes": n, "proposal": proposal}}, upsert=True)
+            run["counts"]["proposed"] = len(weights)
+            run["notes"].append("weights proposed; waiting for a person to approve them")
+            if weights:
+                await ops.notify("pipeline", f"Signal weights re-learned from {n} outcomes: {len(weights)} change(s) waiting for review in Pipeline > Learn.", event="learn_proposal")
     return run["counts"]
+
+
+async def _apply_weights(weights: dict, previous: dict, outcomes: int, *, by: str) -> None:
+    await rs.save_radar_settings({"weights": weights})
+    await _db().settings.update_one({"key": "learning"}, {"$set": {"last_run": now_iso(), "outcomes": outcomes, "weights": weights, "applied_at": now_iso(), "applied_by": by},
+                                                          "$push": {"history": {"$each": [{"at": now_iso(), "by": by, "weights": weights, "previous": previous}], "$slice": -20}}},
+                                    upsert=True)
+    await rs.recompute_all()
+
+
+async def decide_learning(proposal_id: str, approve: bool, by: str) -> dict:
+    state = await _db().settings.find_one({"key": "learning"}, {"_id": 0}) or {}
+    prop = state.get("proposal") or {}
+    if prop.get("id") != proposal_id or prop.get("status") != "pending":
+        raise HTTPException(status_code=409, detail="That weight change is no longer waiting for review")
+    if approve:
+        await _apply_weights(prop["weights"], prop.get("previous") or {}, prop.get("outcomes") or 0, by=by)
+    decided = {**prop, "status": "approved" if approve else "rejected", "decided_by": by, "decided_at": now_iso()}
+    await _db().settings.update_one({"key": "learning"}, {"$set": {"proposal": decided}})
+    return decided
 
 
 def ab_sample_size(baseline_pct: float, lift: float, alpha: float = 0.05, power: float = 0.8) -> int:
@@ -1494,12 +1539,26 @@ def _clean_steps(steps: list) -> list:
     return sorted(out, key=lambda s: s["day"])
 
 
+def lint_sequence(seq: dict) -> List[str]:
+    """Deliverability advice for a sequence (spec §10): no links in the first email, touches 3-5 days apart."""
+    out = []
+    steps = seq.get("steps") or []
+    if steps and any(re.search(r"https?://|\{resource_link\}|<a\s", steps[0].get(k) or "", re.I) for k in ("body_a", "body_b", "body")):
+        out.append("The first email has a link: plain text with no links in the first touch reaches more inboxes.")
+    for a, b in zip(steps, steps[1:]):
+        gap = (b.get("day") or 0) - (a.get("day") or 0)
+        if gap < 3:
+            out.append(f"Touches on day {a.get('day', 0)} and day {b.get('day', 0)} are {gap} day(s) apart: space them 3-5 days.")
+    return out
+
+
 @router.get("/sequences")
 async def list_sequences():
     await ensure_default_sequences()
     seqs = await _db().sequences.find({}, {"_id": 0}).sort("created_at", 1).to_list(200)
     for s in seqs:
         s["enrolled"] = await _db().enrollments.count_documents({"sequence_id": s["id"]})
+        s["warnings"] = lint_sequence(s)
     return seqs
 
 
@@ -1737,6 +1796,32 @@ async def run_tick():
     out = await tick()
     await ab_update()
     return out
+
+
+@router.get("/learn")
+async def learning_state():
+    state = await _db().settings.find_one({"key": "learning"}, {"_id": 0}) or {}
+    return {"auto_apply": bool(state.get("auto_apply")), "last_run": state.get("last_run"), "outcomes": state.get("outcomes"), "weights": state.get("weights"),
+            "proposal": state.get("proposal"), "history": (state.get("history") or [])[-5:], "defaults": rm.TYPE_WEIGHTS}
+
+
+class LearnDecisionIn(BaseModel):
+    approve: bool
+
+
+@router.post("/learn/proposals/{proposal_id}", dependencies=[admin_only])
+async def decide_learning_proposal(proposal_id: str, body: LearnDecisionIn, user: dict = Depends(get_current_admin)):
+    return await decide_learning(proposal_id, body.approve, user["email"])
+
+
+class LearnSettingsIn(BaseModel):
+    auto_apply: bool
+
+
+@router.put("/learn/settings", dependencies=[admin_only])
+async def learning_settings(body: LearnSettingsIn, user: dict = Depends(get_current_admin)):
+    await _db().settings.update_one({"key": "learning"}, {"$set": {"auto_apply": body.auto_apply, "auto_apply_by": user["email"], "auto_apply_at": now_iso()}}, upsert=True)
+    return await learning_state()
 
 
 @router.post("/learn", dependencies=[admin_only])

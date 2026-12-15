@@ -32,6 +32,8 @@ from compliance import router as compliance_router, public as outbound_public
 import ops
 import mcp_server
 import pipeline
+import golive
+import people
 import internal_traffic
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -208,6 +210,8 @@ app.include_router(outbound_webhooks)
 app.include_router(outbound_public)
 app.include_router(compliance_router)
 app.include_router(pipeline.router)
+app.include_router(golive.router)
+app.include_router(people.router)
 app.include_router(ops.router)
 app.include_router(ops.public)
 app.include_router(mcp_server.public)
@@ -360,7 +364,10 @@ async def on_startup():
     for surface in ("sol", "mcp"):
         tool_registry.REGISTRY.route("warm up", surface)
     import radar_service  # Settings → Sales team becomes the Leads Radar's reps, once
-    if await radar_service.ensure_sales_team():
+    team_changed = await radar_service.ensure_sales_team()
+    atlas_changed = await radar_service.ensure_territory_atlas()  # the Nov 2026 territory atlas, once per database
+    mailboxes = await people.ensure_roster_emails()  # confirmed sales mailboxes, once per database
+    if atlas_changed or team_changed or (mailboxes and (mailboxes["changed"] or mailboxes["added"])):
         asyncio.create_task(radar_service.recompute_all())
     # Sol knows every published item from the first message, and keeps up on its own. Every process needs its own
     # copy of the index, so this one runs everywhere.

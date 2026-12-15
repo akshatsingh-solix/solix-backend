@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Iterable, List, Optional
 
@@ -244,7 +245,10 @@ ISO2 = {"united states": "US", "canada": "CA", "united kingdom": "GB", "germany"
         "spain": "ES", "italy": "IT", "switzerland": "CH", "austria": "AT", "sweden": "SE", "denmark": "DK", "norway": "NO", "finland": "FI", "belgium": "BE",
         "india": "IN", "singapore": "SG", "australia": "AU", "united arab emirates": "AE", "japan": "JP", "liechtenstein": "LI", "luxembourg": "LU", "portugal": "PT"}
 
-# The routing table the original Leads Radar used, as the editable default.
+# The territory atlas (Solix Sales, current as of 3 Nov 2026: the 1 Oct BDR/AE alignment, exits and role changes since, and
+# live DigiPrise account ownership). It is the editable default; Settings changes are kept, and `apply_atlas` brings a
+# database saved before this atlas up to date once.
+ATLAS_AS_OF = "2026-11-03"
 SALES_REPS = [
     ("Andy Hebert", "CT, MA, RI, NH, VT, ME"),
     ("Tracy Blackburn", "OH, KY, TN, GA, AL, MS, NJ"),
@@ -253,24 +257,137 @@ SALES_REPS = [
     ("Keith Lee", "CO, TX, IN"),
     ("Brenda Goldstein", "S. CA, AZ, UT, NM, IL"),
     ("Steve Morris", "WI, MI, LA, ND, SD, NE, KS, OK, MN, AR, IA"),
-    ("Jason Russo", "NY, PA, LATAM, and anything needing routing"),
+    ("Jason Russo", "VP North America: NY and PA until the seat is filled, LATAM, and anything needing routing"),
     ("Alan Schneider", "Named accounts"),
     ("Robert Hicks", "Strategic named accounts"),
-    ("Bob Wright", "Canada"),
-    ("Matt Long", "Europe and UK"),
-    ("Anil Kumar", "Middle East and Africa"),
-    ("Samit Mandal", "APAC, India, Japan"),
+    ("Bob Wright", "VP Canada: all provinces"),
+    ("Matt Long", "VP Europe and UK"),
+    ("Anil Kumar Ramiah", "Regional VP Middle East and Africa"),
+    ("Samit Mandal", "VP APAC, including India"),
 ]
 REP_PATCH = dict(SALES_REPS)
 
+# Who is who. role: gvp | vp | ae | named | overlay | bdr. Account owners are everyone but BDRs and the GVP.
+ROSTER = [
+    {"name": "David Zuccolotto", "role": "gvp", "title": "GVP Sales", "region": "Global"},
+    {"name": "Jason Russo", "role": "vp", "title": "VP North America", "region": "USA", "also": ["LATAM"], "reports_to": "David Zuccolotto"},
+    {"name": "Bob Wright", "role": "vp", "title": "VP Canada and rep", "region": "Canada", "reports_to": "David Zuccolotto", "bdr": "Ann-Sophie Pauli",
+     "covers": ["All provinces"]},
+    {"name": "Matt Long", "role": "vp", "title": "VP Europe", "region": "Europe & UK", "reports_to": "David Zuccolotto"},
+    {"name": "Anil Kumar Ramiah", "role": "vp", "title": "Regional VP MEA", "region": "MEA", "reports_to": "David Zuccolotto",
+     "covers": ["UAE", "Bahrain", "Saudi Arabia", "Nigeria", "Ethiopia", "South Africa"]},
+    {"name": "Samit Mandal", "role": "vp", "title": "VP APAC (player coach)", "region": "APAC", "reports_to": "David Zuccolotto",
+     "covers": ["Malaysia", "Singapore", "Thailand", "India"]},
+    {"name": "Tracy Blackburn", "role": "ae", "region": "USA", "reports_to": "Jason Russo", "bdr": None},
+    {"name": "Andy Hebert", "role": "ae", "region": "USA", "reports_to": "Jason Russo", "bdr": "Miranda Fernandez"},
+    {"name": "Bo Deas", "role": "ae", "region": "USA", "reports_to": "Jason Russo", "bdr": "Miranda Fernandez"},
+    {"name": "Brenda Goldstein", "role": "ae", "region": "USA", "reports_to": "Jason Russo", "bdr": "Miranda Fernandez"},
+    {"name": "Hameed Hemmat", "role": "ae", "region": "USA", "reports_to": "Jason Russo", "bdr": "Marina Rincon"},
+    {"name": "Keith Lee", "role": "ae", "region": "USA", "reports_to": "Jason Russo", "bdr": "Marina Rincon",
+     "note": "Also holds existing Australia and NZ accounts until the Australia hire starts."},
+    {"name": "Steve Morris", "role": "ae", "region": "USA", "reports_to": "Jason Russo", "bdr": "Marina Rincon"},
+    {"name": "Robert Hicks", "role": "named", "title": "Strategic named accounts", "region": "USA", "reports_to": "Jason Russo"},
+    {"name": "Alan Schneider", "role": "named", "title": "Named accounts", "region": "USA", "reports_to": "Jason Russo"},
+    {"name": "Bill Enyart", "role": "overlay", "title": "ECS sales overlay", "region": "USA", "also": ["Canada"], "product": "ECS",
+     "reports_to": "Jason Russo (USA), Bob Wright (Canada)", "since": "2026-11-03",
+     "note": "Works alongside the account owner on existing clients; does not own accounts."},
+    {"name": "Mike Hamm", "role": "ae", "region": "Europe & UK", "reports_to": "Matt Long", "bdr": "Ann-Sophie Pauli",
+     "covers": ["UK", "Nordics", "Switzerland", "France", "Germany"]},
+    {"name": "Surbhi Maghan", "role": "ae", "region": "Europe & UK", "reports_to": "Matt Long", "bdr": "Ann-Sophie Pauli",
+     "covers": ["UK public sector", "Benelux", "Spain", "Italy", "Portugal"]},
+    {"name": "Ravi Summan", "role": "ae", "region": "Europe & UK", "reports_to": "Matt Long", "bdr": "Ann-Sophie Pauli", "covers": ["UK", "Germany"]},
+    {"name": "Wisnu Pranajaya", "role": "ae", "title": "Director of Sales, Indonesia", "region": "APAC", "reports_to": "Samit Mandal", "covers": ["Indonesia"]},
+    {"name": "Ann-Sophie Pauli", "role": "bdr", "title": "BDR team lead", "region": "Europe & UK", "also": ["Canada"]},
+    {"name": "Miranda Fernandez", "role": "bdr", "region": "USA", "supports": ["Andy Hebert", "Bo Deas", "Brenda Goldstein"]},
+    {"name": "Marina Rincon", "role": "bdr", "region": "USA", "supports": ["Hameed Hemmat", "Keith Lee", "Steve Morris"]},
+]
+OWNER_ROLES = ("vp", "ae", "named")
+
+# Seats nobody holds yet. Their states/countries route to the person covering, marked "interim" so they stay visible.
+OPEN_SEATS = [
+    {"seat": "New York / Pennsylvania", "region": "USA", "states": ["NY", "PA"], "covered_by": "Jason Russo",
+     "note": "Matt Tobin left on 16 Oct 2026. Jason covers until the seat is filled; BDR owner to be named."},
+    {"seat": "Australia and New Zealand", "region": "APAC", "countries": ["Australia", "New Zealand"], "covered_by": "Samit Mandal",
+     "note": "Sales Director hire in progress. Existing ANZ accounts (e.g. Insignia Financial) stay with Keith Lee."},
+    {"seat": "South Korea", "region": "APAC", "countries": ["South Korea", "Korea"], "covered_by": "Samit Mandal", "note": "Hire in progress."},
+    {"seat": "Japan", "region": "APAC", "countries": ["Japan"], "covered_by": "Samit Mandal", "note": "No rep today."},
+    {"seat": "Latin America", "region": "LATAM", "countries": [], "covered_by": "Jason Russo", "note": "No dedicated LATAM rep yet; leads route to Jason."},
+    {"seat": "Turkey", "region": "MEA", "countries": ["Turkey", "Türkiye"], "covered_by": "Anil Kumar Ramiah", "pending": True,
+     "note": "Routing decision pending: accounts show as needing routing until it is made."},
+]
+# People who left or changed role since the 1 Oct alignment, and who picks up what they held.
+DEPARTED = {"Matt Tobin": "Jason Russo", "Akshay Kumar": "Samit Mandal"}
+RENAMED = {"Anil Kumar": "Anil Kumar Ramiah"}
+
+_NORDICS = ("Sweden", "Norway", "Denmark", "Finland", "Iceland")
+_BENELUX = ("Netherlands", "Belgium", "Luxembourg")
+ATLAS_COUNTRIES = {
+    # Europe: fixed country lines only where one rep owns the country. The UK and Germany are shared (Mike Hamm, Ravi Summan,
+    # Surbhi Maghan for UK public sector), so they go to Matt Long by country and to the rep by named account.
+    **{c: "Mike Hamm" for c in (*_NORDICS, "Switzerland", "France")},
+    **{c: "Surbhi Maghan" for c in (*_BENELUX, "Spain", "Italy", "Portugal")},
+    "Indonesia": "Wisnu Pranajaya",
+}
+
+ATLAS_NAMED = [
+    # USA, strategic and named
+    *[(m, "Robert Hicks") for m in ("pepsico", "colgate palmolive", "merck & co", "merck and co", "metlife", "bristol myers squibb")],
+    *[(m, "Alan Schneider") for m in ("elevance", "mcdonald", "ecolab", "medline", "cargill")],
+    # NY / PA seat, covered by Jason until filled
+    *[(m, "Jason Russo") for m in ("cencora", "new york life", "us steel", "united states steel", "teleflex")],
+    # Canada
+    *[(m, "Bob Wright") for m in ("enbridge", "irving oil", "alberta health", "bcldb", "bc liquor", "western financial group", "suncor")],
+    # Europe
+    *[(m, "Mike Hamm") for m in ("nhs", "centrica", "bae systems", "sandvik", "danfoss", "wartsila", "swiss re", "sanofi", "brenntag")],
+    *[(m, "Surbhi Maghan") for m in ("barco", "rotork", "north yorkshire council")],
+    *[(m, "Ravi Summan") for m in ("church of england", "british heart foundation", "bertelsmann", "bmg", "aviva")],
+    # Middle East and Africa
+    *[(m, "Anil Kumar Ramiah") for m in ("dubai islamic bank", "bank abc", "saudi electricity", "access bank", "central bank of nigeria",
+                                         "nib international bank", "hollard", "standard bank")],
+    # APAC
+    *[(m, "Samit Mandal") for m in ("celcomdigi", "motul", "olam", "tmbthanachart", "infineon")],
+]
+
+
+# Confirmed mailboxes (sales leadership, Dec 2026). Not every address follows first.last, so these win over the guess.
+# Brenda Goldstein's is still the first.last guess until confirmed.
+ROSTER_EMAILS_AS_OF = "2026-12-15"
+ROSTER_EMAILS = {
+    "David Zuccolotto": "david.zuccolotto@solix.com",
+    "Jason Russo": "jason.russo@solix.com",
+    "Bob Wright": "bob.wright@solix.com",
+    "Matt Long": "matt.long@solix.com",
+    "Anil Kumar Ramiah": "anil.kumar@solix.com",
+    "Samit Mandal": "samit.m@solix.com",
+    "Tracy Blackburn": "tracy.blackburn@solix.com",
+    "Andy Hebert": "andy.hebert@solix.com",
+    "Bo Deas": "bo.deas@solix.com",
+    "Hameed Hemmat": "hameed.hemmat@solix.com",
+    "Keith Lee": "keith.lee@solix.com",
+    "Steve Morris": "steven.morris@solix.com",
+    "Robert Hicks": "robert.hicks@solix.com",
+    "Alan Schneider": "alan.schneider@solix.com",
+    "Bill Enyart": "bill.enyart@solix.com",
+    "Mike Hamm": "mike.hamm@solix.com",
+    "Surbhi Maghan": "surbhi.maghan@solix.com",
+    "Ravi Summan": "ravi.summan@solix.com",
+    "Wisnu Pranajaya": "wpranajaya@solix.com",
+    "Ann-Sophie Pauli": "annsophie.p@solix.com",
+    "Miranda Fernandez": "miranda.f@solix.com",
+    "Marina Rincon": "marina.r@solix.com",
+}
+
 
 def rep_email_guess(name: str) -> str:
-    """Solix addresses follow first.last@solix.com; a rep's real address can be set in Settings → Sales team."""
+    """A rep's mailbox: the confirmed one when known, else first.last@solix.com. Editable in Settings → Sales people."""
+    if name in ROSTER_EMAILS:
+        return ROSTER_EMAILS[name]
     return ".".join(re.sub(r"[^a-z]", "", part) for part in name.lower().split()) + "@solix.com"
 
 
 DEFAULT_TERRITORIES: dict = {
-    "territory_owners": {"USA": "Jason Russo", "LATAM": "Jason Russo", "Canada": "Bob Wright", "Europe & UK": "Matt Long", "MEA": "Anil Kumar", "APAC": "Samit Mandal", "Unrouted": "Jason Russo"},
+    "territory_owners": {"USA": "Jason Russo", "LATAM": "Jason Russo", "Canada": "Bob Wright", "Europe & UK": "Matt Long", "MEA": "Anil Kumar Ramiah",
+                         "APAC": "Samit Mandal", "Unrouted": "Jason Russo"},
     "us_states": {
         **{s: "Andy Hebert" for s in ("CT", "MA", "RI", "NH", "VT", "ME")},
         **{s: "Tracy Blackburn" for s in ("OH", "KY", "TN", "GA", "AL", "MS", "NJ")},
@@ -283,14 +400,14 @@ DEFAULT_TERRITORIES: dict = {
     },
     # California splits by HQ ZIP: 93600 and above is north.
     "ca_split": {"zip": 93600, "north": "Hameed Hemmat", "south": "Brenda Goldstein"},
-    # Country overrides inside a region (e.g. the EchoLocate EU AEs). Empty = the region owner.
-    "countries": {},
+    # Country overrides inside a region. Empty = the region owner.
+    "countries": dict(ATLAS_COUNTRIES),
     "named_accounts": [
         {"match": m, "rep": r} for m, r in [
             ("ahold delhaize", "Andy Hebert"), ("fcci insurance", "Andy Hebert"), ("sensata", "Andy Hebert"), ("shaw industries", "Andy Hebert"), ("terex", "Andy Hebert"), ("whitecap", "Andy Hebert"),
             ("avery dennison", "Tracy Blackburn"), ("dana incorporated", "Tracy Blackburn"), ("eaton", "Tracy Blackburn"), ("ge appliances", "Tracy Blackburn"), ("georgia-pacific", "Tracy Blackburn"),
-            ("progressive", "Tracy Blackburn"), ("citi", "Tracy Blackburn"), ("stanley black", "Tracy Blackburn"),
-            ("sealed air", "Bo Deas"), ("tempur sealy", "Bo Deas"), ("w. l. gore", "Bo Deas"), ("w.l. gore", "Bo Deas"), ("willis towers watson", "Bo Deas"), ("trane", "Bo Deas"), ("molson coors", "Bo Deas"),
+            ("progressive", "Tracy Blackburn"), ("citi", "Tracy Blackburn"), ("citigroup", "Tracy Blackburn"), ("stanley black", "Tracy Blackburn"),
+            ("sealed air", "Bo Deas"), ("tempur sealy", "Bo Deas"), ("w. l. gore", "Bo Deas"), ("willis towers watson", "Bo Deas"), ("trane", "Bo Deas"), ("molson coors", "Bo Deas"),
             ("pvh", "Bo Deas"), ("reynolds", "Bo Deas"), ("american tire", "Bo Deas"), ("ryder", "Bo Deas"), ("brink", "Bo Deas"),
             ("adeia", "Hameed Hemmat"), ("broadcom", "Hameed Hemmat"), ("coopervision", "Hameed Hemmat"), ("juniper", "Hameed Hemmat"), ("linkedin", "Hameed Hemmat"), ("ross stores", "Hameed Hemmat"),
             ("shutterfly", "Hameed Hemmat"), ("starbucks", "Hameed Hemmat"), ("deckers", "Hameed Hemmat"), ("wells fargo", "Hameed Hemmat"), ("amazon", "Hameed Hemmat"), ("netapp", "Hameed Hemmat"),
@@ -302,15 +419,75 @@ DEFAULT_TERRITORIES: dict = {
             ("zurich", "Brenda Goldstein"), ("health care service corp", "Brenda Goldstein"),
             ("acco brands", "Steve Morris"), ("aig", "Steve Morris"), ("corebridge", "Steve Morris"), ("usg", "Steve Morris"), ("helen of troy", "Steve Morris"), ("j.b. hunt", "Steve Morris"),
             ("jb hunt", "Steve Morris"), ("johnson controls", "Steve Morris"), ("motorola", "Steve Morris"), ("pathward", "Steve Morris"), ("regal rexnord", "Steve Morris"), ("donaldson", "Steve Morris"),
-            ("cargill", "Alan Schneider"), ("ecolab", "Alan Schneider"), ("elevance", "Alan Schneider"), ("mcdonald", "Alan Schneider"), ("medline", "Alan Schneider"),
-            ("merck & co", "Robert Hicks"), ("metlife", "Robert Hicks"), ("pepsico", "Robert Hicks"),
-            ("alberta health", "Bob Wright"), ("suncor", "Bob Wright"), ("bc liquor", "Bob Wright"), ("irving oil", "Bob Wright"), ("enbridge", "Bob Wright"),
+            *ATLAS_NAMED,
         ]
     ],
-    "rep_territory": {"Bob Wright": "Canada", "Matt Long": "Europe & UK", "Anil Kumar": "MEA", "Samit Mandal": "APAC"},
+    "rep_territory": {"Bob Wright": "Canada", "Matt Long": "Europe & UK", "Anil Kumar Ramiah": "MEA", "Samit Mandal": "APAC",
+                      "Mike Hamm": "Europe & UK", "Surbhi Maghan": "Europe & UK", "Ravi Summan": "Europe & UK", "Wisnu Pranajaya": "APAC"},
     # rep name -> staff email, so routed accounts land on a real admin user / team member.
     "rep_emails": {},
+    "roster": [dict(p) for p in ROSTER],
+    "open_seats": [dict(s) for s in OPEN_SEATS],
+    "atlas_as_of": ATLAS_AS_OF,
 }
+
+
+def match_key(text: str) -> str:
+    """Both sides of a named-account match in one form: 'W. L. Gore & Associates' and 'w. l. gore' -> 'wl gore …';
+    'Wärtsilä' -> 'wartsila'; 'Colgate-Palmolive' -> 'colgate palmolive'."""
+    t = unicodedata.normalize("NFKD", text or "")
+    t = "".join(ch for ch in t if not unicodedata.combining(ch)).lower()
+    t = re.sub(r"[-/]", " ", t).replace("&", " and ")
+    t = re.sub(r"\band\b", " ", t)
+    k = re.sub(r"[.,'’\"()|]", " ", t)
+    k = re.sub(r"\s+", " ", k).strip()
+    k = re.sub(r"\b([a-z0-9]) (?=[a-z0-9]\b)", r"\1", k)
+    return re.sub(r"^the ", "", k)
+
+
+def named_match(company_name: str, named: List[dict]) -> Optional[dict]:
+    """The named-account entry for a company: the longest match wins, so 'bank abc' beats 'bank' and 'citigroup' beats 'citi'."""
+    name = match_key(company_name)
+    best = None
+    for na in named or []:
+        m = match_key(na.get("match") or "")
+        if m and na.get("rep") and re.search(r"(?<![a-z0-9])" + re.escape(m) + r"(?![a-z0-9])", name):
+            if best is None or len(m) > len(best[0]):
+                best = (m, na)
+    return best[1] if best else None
+
+
+def apply_atlas(current: dict) -> dict:
+    """A saved territory table brought up to the atlas: renamed and departed people replaced, the atlas's countries, states,
+    named accounts, region owners, roster and open seats set. Anything else a person added in Settings is kept."""
+    swap = {**RENAMED, **DEPARTED}
+    fix = lambda rep: swap.get(rep, rep) if isinstance(rep, str) else rep
+    out = {k: current.get(k, v) for k, v in DEFAULT_TERRITORIES.items()}
+    out["territory_owners"] = {**{k: fix(v) for k, v in (out.get("territory_owners") or {}).items()}, **DEFAULT_TERRITORIES["territory_owners"]}
+    out["us_states"] = {**{k: fix(v) for k, v in (out.get("us_states") or {}).items()},
+                        **{s: r for s, r in DEFAULT_TERRITORIES["us_states"].items()}}
+    out["ca_split"] = {**(out.get("ca_split") or {}), "north": "Hameed Hemmat", "south": "Brenda Goldstein"}
+    out["countries"] = {**{k: fix(v) for k, v in (out.get("countries") or {}).items()}, **ATLAS_COUNTRIES}
+    atlas_keys = {match_key(m) for m, _ in ATLAS_NAMED}
+    kept = [{"match": n.get("match"), "rep": fix(n.get("rep"))} for n in (out.get("named_accounts") or []) if match_key(n.get("match") or "") not in atlas_keys]
+    out["named_accounts"] = kept + [{"match": m, "rep": r} for m, r in ATLAS_NAMED]
+    out["rep_territory"] = {**{fix(k): v for k, v in (out.get("rep_territory") or {}).items() if k not in DEPARTED}, **DEFAULT_TERRITORIES["rep_territory"]}
+    out["rep_emails"] = {fix(k): v for k, v in (out.get("rep_emails") or {}).items() if k not in DEPARTED}
+    out["roster"] = [dict(p) for p in ROSTER]
+    out["open_seats"] = [dict(s) for s in OPEN_SEATS]
+    out["atlas_as_of"] = ATLAS_AS_OF
+    return out
+
+
+def _open_seat(cfg: dict, state: Optional[str] = None, country: Optional[str] = None) -> Optional[dict]:
+    for seat in cfg.get("open_seats") or []:
+        if state and state in (seat.get("states") or []):
+            return seat
+        if country and country in (seat.get("countries") or []):
+            return seat
+    return None
+
+
 _CA_NORTH_CITIES = re.compile(r"san francisco|oakland|san jose|sacramento|palo alto|mountain view|sunnyvale|santa clara|fremont|redwood|menlo park|san mateo|berkeley|walnut creek|pleasanton|"
                               r"san ramon|santa rosa|napa|stockton|modesto|fresno|cupertino|milpitas|foster city|south san francisco|emeryville|hayward|concord|livermore|dublin, ca|san rafael|"
                               r"petaluma|roseville|folsom|rancho cordova", re.I)
@@ -366,13 +543,11 @@ def route(company_name: str, country: Optional[str], location: Optional[str] = N
     """Owner for one piece of geography. Named accounts win, then US state, then country/region."""
     cfg = cfg or DEFAULT_TERRITORIES
     owners = cfg.get("territory_owners") or {}
-    name = company_key(company_name)
-    for na in cfg.get("named_accounts") or []:
-        m = (na.get("match") or "").strip().lower()
-        if m and re.search(r"(?<![a-z0-9])" + re.escape(m) + r"(?![a-z0-9])", name):
-            rep = na.get("rep")
-            territory = (cfg.get("rep_territory") or {}).get(rep) or (territory_of(country) if country else "USA")
-            return {"territory": territory, "rep": rep, "basis": "named"}
+    na = named_match(company_name, cfg.get("named_accounts") or [])
+    if na:
+        rep = na.get("rep")
+        territory = (cfg.get("rep_territory") or {}).get(rep) or (territory_of(country) if country else "USA")
+        return {"territory": territory, "rep": rep, "basis": "named"}
     territory = territory_of(country)
     if territory == "USA":
         st = state_abbr(location, state)
@@ -389,10 +564,16 @@ def route(company_name: str, country: Optional[str], location: Optional[str] = N
                 return {"territory": territory, "rep": split.get("south"), "basis": "state"}
             return {"territory": territory, "rep": owners.get("USA"), "basis": "needs_routing"}
         rep = (cfg.get("us_states") or {}).get(st)
+        seat = _open_seat(cfg, state=st)
+        if seat and rep == seat.get("covered_by"):
+            return {"territory": territory, "rep": rep, "basis": "interim", "seat": seat.get("seat")}
         return {"territory": territory, "rep": rep or owners.get("USA"), "basis": "state" if rep else "needs_routing"}
     country_rep = (cfg.get("countries") or {}).get(country_norm(country))
     if country_rep:
         return {"territory": territory, "rep": country_rep, "basis": "country"}
+    seat = _open_seat(cfg, country=country_norm(country))
+    if seat:
+        return {"territory": territory, "rep": seat.get("covered_by") or owners.get(territory), "basis": "needs_routing" if seat.get("pending") else "interim", "seat": seat.get("seat")}
     return {"territory": territory, "rep": owners.get(territory) or owners.get("Unrouted"), "basis": "needs_routing" if territory == "Unrouted" else "country"}
 
 
@@ -406,15 +587,15 @@ def route_company(name: str, signals: List[dict], hq: Optional[dict], cfg: Optio
         r = route(name, s.get("country"), s.get("location"), s.get("state"), s.get("zip"), cfg)
         if r["basis"] == "named":
             named = r
-        k = (r["territory"], r["rep"], r["basis"])
+        k = (r["territory"], r["rep"], r["basis"], r.get("seat"))
         votes[k] = votes.get(k, 0) + 1
     if named:
         return named
     if not votes:
         r = route(name, None, None, None, None, cfg)
         return r if r["basis"] == "named" else {"territory": "Unrouted", "rep": (cfg or DEFAULT_TERRITORIES).get("territory_owners", {}).get("Unrouted"), "basis": "needs_routing"}
-    (t, rep, basis), _ = max(votes.items(), key=lambda kv: kv[1])
-    return {"territory": t, "rep": rep, "basis": basis}
+    (t, rep, basis, seat), _ = max(votes.items(), key=lambda kv: kv[1])
+    return {"territory": t, "rep": rep, "basis": basis, **({"seat": seat} if seat else {})}
 
 
 # --- Scoring ------------------------------------------------------------------------

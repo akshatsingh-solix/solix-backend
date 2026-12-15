@@ -41,6 +41,9 @@ public = APIRouter(prefix="/api/outbound", tags=["outbound-public"])
 can_comply = Depends(require_roles("admin", "compliance"))
 can_suppress = Depends(require_roles("admin", "compliance", "sales"))
 
+# Roles that never buy archiving or application retirement: a cold email to them is noise (spec G3, negative scoring).
+NON_BUYER = re.compile(r"\b(sales|account executive|account manager|business development|bdr|sdr|marketing|recruit\w*|talent acquisition|human resources|"
+                       r"hr (manager|director|business partner|generalist)|intern(ship)?|student|executive assistant|administrative assistant|personal assistant)\b", re.I)
 REASONS = ("unsubscribed", "bounced", "not_interested", "dnc", "gdpr_erasure", "complaint", "manual")
 REGIONS = ("eu", "uk", "us", "global")
 DEFAULT_OUTBOUND = {
@@ -59,6 +62,11 @@ DEFAULT_OUTBOUND = {
     # Data accuracy gate (data_quality.py): "conflicts" blocks accounts whose size or industry sources disagree;
     # "verified" also blocks until every core fact is verified; "off" only warns.
     "data_gate": "conflicts",
+    # Confidence gate (spec G3) and touch caps (G10): a known company size or revenue band; at most this many emails to one
+    # account in Europe and the UK (0 = no cap).
+    "require_company_size": True, "eu_account_email_cap": 100,
+    # Go-live records (C-16, C-21): DPIA and record of processing, filled in Compliance.
+    "dpia_ref": None, "dpia_date": None, "ropa_ref": None, "visitor_review_ref": None,
     "site_url": "https://www.solix.com",  # product pages linked from persona emails
 }
 
@@ -198,6 +206,8 @@ async def gate(contact: dict, company: Optional[dict], settings: Optional[dict] 
         reasons.append("No contact name")
     if not contact.get("title"):
         reasons.append("No job title")
+    elif NON_BUYER.search(contact["title"]):
+        reasons.append(f"'{contact['title']}' is not a buyer role (confidence gate: in-persona title)")
     if not contact.get("lawful_basis"):
         reasons.append("No lawful basis recorded")
     countries, region, explicit = recipient_location(contact, company)
@@ -220,6 +230,12 @@ async def gate(contact: dict, company: Optional[dict], settings: Optional[dict] 
             reasons.append(f"Account excluded: {company['excluded_reason']}")
         if not (company.get("signal_count") or 0) and "website" not in (company.get("signal_types") or []):
             reasons.append("Account has no intent signal")
+        if settings.get("require_company_size", True) and not (company.get("employees") or company.get("revenue_usd") or company.get("revenue_band") or company.get("segment")):
+            reasons.append("No company size or revenue band on the account (confidence gate): enrich it or set it by hand")
+        if settings.get("eu_account_email_cap") and region in ("eu", "uk"):
+            sent = await _db().sends.count_documents({"company_id": company.get("id"), "channel": {"$ne": "linkedin"}})
+            if sent >= int(settings["eu_account_email_cap"]):
+                reasons.append(f"{sent} emails already sent to this account: the Europe cap is {settings['eu_account_email_cap']} per account")
         if (company.get("score") or 0) < float(settings.get("min_account_score") or 0):
             reasons.append(f"Account score {round(company.get('score') or 0)} is under {settings.get('min_account_score')}")
         if company.get("status") in ("not_a_fit", "won", "lost", "meeting_booked", "opportunity"):
@@ -400,6 +416,12 @@ class OutboundSettingsIn(BaseModel):
     ab_min_sends: Optional[int] = Field(default=None, ge=10, le=1000)
     ab_baseline_pct: Optional[float] = Field(default=None, ge=0.1, le=50)
     ab_lift: Optional[float] = Field(default=None, ge=1.1, le=10)
+    require_company_size: Optional[bool] = None
+    eu_account_email_cap: Optional[int] = Field(default=None, ge=0, le=10000)
+    dpia_ref: Optional[str] = Field(default=None, max_length=120)
+    dpia_date: Optional[str] = Field(default=None, max_length=10)
+    ropa_ref: Optional[str] = Field(default=None, max_length=120)
+    visitor_review_ref: Optional[str] = Field(default=None, max_length=120)
 
 
 @router.get("/settings")

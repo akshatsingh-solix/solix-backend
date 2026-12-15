@@ -64,10 +64,37 @@ account gets a primary product line like an inbound lead:
 
 Named account first, then US state (California splits at ZIP 93600: north to
 Hameed Hemmat, south to Brenda Goldstein), then country and region. The table
-is editable in **Admin → Radar → Territories**; reps map to staff emails through
+is editable in **Admin → Radar → Setup → Territories**; reps map to staff emails through
 the Team list or the rep-email overrides. A person's owner choice is never
 overwritten. Accounts the rules can't place are flagged "needs routing" and the
 watchdog alerts on them.
+
+### Territory atlas (as of 3 Nov 2026)
+
+`radar_model.py` carries the Solix Global Territories atlas: `ROSTER` (everyone, with role, region,
+reporting line and BDR), `ATLAS_COUNTRIES`, `ATLAS_NAMED` (named accounts per rep), `OPEN_SEATS`,
+`DEPARTED` and `RENAMED`. On first start after an atlas update, `radar_service.ensure_territory_atlas()`
+runs once (recorded in `settings{key:"migrations"}` as `territory_atlas_<date>`):
+
+* the saved territory table takes the atlas's owners, states, countries and named accounts; additions
+  made by hand that the atlas doesn't contradict are kept;
+* people who left (Matt Tobin, Akshay Kumar) come off the table and the Team list, and the accounts and
+  leads they owned move to whoever covers their seat (Jason Russo, Samit Mandal);
+* people new to the atlas join the Team list with a first.last@solix.com address. **Confirm these in
+  Settings → Sales people**: the readiness check fails while a routed rep has no email;
+* the previous table and team are kept in the migration record so it can be reversed by hand.
+
+Named-account matching ignores case, accents, punctuation, "&"/"and", legal suffixes and a leading
+"The" (`radar_model.match_key`), and the longest match wins, so "W. L. Gore", "Merck & Co." and
+"Wärtsilä" match. A state or country held by an open seat routes to the person covering it with basis
+"interim" (shown as "open seat, interim cover"); Turkey stays "needs routing" until its decision is made.
+
+**Radar → Territories** shows the atlas: a US tile map by rep (grey = open seat under interim cover), each
+region's lead, people, countries, named accounts, account counts and BDRs, open seats, and warnings
+(a routed rep with no email, accounts needing routing). `GET /api/admin/radar/atlas` serves it.
+
+When a positive reply is handed to sales, the lead also gets the owner's BDR from the roster
+(`bdr`, `bdr_email`), and the BDR receives the same reply alert as the owner.
 
 ## 4b. Competitors are never prospects
 
@@ -173,6 +200,38 @@ The engineering spec for EchoLocate reviewed this implementation's design agains
 | A/B | Sample size declared up front from a two-proportion power calculation (about 1,140 per variant to detect a doubling from 2%), then a significance test; otherwise the control stays | `outbound.ab_update` |
 | Learning | "Contacted, no reply" counts as a no only 21 days after the first send | `outbound.learn` |
 | Watchdog | Adds: model shutdown dates, approval backlog over 48 h, review lane over 24 h, sends stuck mid-call, daily model-call budget, and a ping to an external dead-man's switch (`DEADMAN_URL`) | `ops.watchdog` |
+
+### 7c. Spec gaps closed in December 2026
+
+A line-by-line audit against the engineering spec found these not yet built; they are now.
+
+| Spec | What MarkHub does | Code |
+|---|---|---|
+| §12 step 7: a person reviews a weight change | The Monday re-learn stores a **proposal**; nothing changes until an admin approves it on Journey (Signal-weight review). "Apply without review" can be switched on; each applied change keeps what it replaced (last 20) | `outbound.learn`, `decide_learning`, `GET/POST /api/admin/outbound/learn…` |
+| Step 16: BDR assignment | The owner's BDR from the territory roster is set on the lead and alerted on a positive reply | `radar_service.bdr_for`, `outbound.promote_to_lead` |
+| G3 confidence gate | Also blocks sales, marketing, HR, recruiting, assistant, intern and student titles, and accounts with no known employee count or revenue (switchable: `require_company_size`) | `compliance.gate` |
+| G10 Europe volume | At most `eu_account_email_cap` (100) emails per EU/UK account, ever | `compliance.gate` |
+| §3 state machine | The sender itself refuses a draft nobody approved while approval is required: it goes back to *pending approval* | `outbound.send_step` |
+| Priority service level | Strong accounts not in outreach 24 hours after turning Strong are counted (SLA gate on Qualify) and listed under Needs you. `strength_since` records when an account reached its tier | `pipeline._qualify`, `radar_service._compute` |
+| §10 first touch | The shipped first email has no link; sequences with a link in the first email or touches under 3 days apart carry a warning, in the list and live in the editor | `outbound.lint_sequence` |
+| C-18 chatbot disclosure | Sol introduces itself as Solix's AI assistant | `ConciergeWidget.jsx` |
+| Go-live | A readiness checklist (below) | `golive.py` |
+
+### 7d. Go-live readiness (Journey → Go-live readiness)
+
+`GET /api/admin/pipeline/readiness` checks three lists. **Sandbox** must be clear before testing with
+real accounts (nothing leaves while the provider is dry run or the live-send switch is off); **Live**
+must be clear before the server's `OUTBOUND_LIVE_SENDING` switch is turned on. Each check says what it found and
+the exact fix.
+
+| List | Checks |
+|---|---|
+| Platform | `JWT_SECRET` 32+ characters, `UNSUBSCRIBE_SECRET`, an AI model key, watchdog ran in the last hour, `DEADMAN_URL` |
+| Sandbox | every routed rep has an email; accounts needing routing; dry run / switch off; human approval on; a send has gone through the journey |
+| Live | signed LIA per region; DPIA reference and date, and RoPA reference (Compliance → Records); sender name and postal address; `PUBLIC_API_URL`; an email provider; `INSTANTLY_WEBHOOK_SECRET` when Instantly sends; SPF, DMARC (policy shown) and DKIM on the sending domain, looked up live; `REACHER_URL` verifier; country rules confirmed by counsel; website-visitor signal review (C-22) recorded or the source off; retention enforcement; `#replies` Slack; DigiPrise; the live-send switch itself |
+
+Operating sequence: clear Platform and Sandbox → run a week in dry run with real accounts and approvals →
+clear Live → turn on `OUTBOUND_LIVE_SENDING` with a low daily cap → raise the cap as bounce and complaint rates hold.
 
 ## 8. Compliance
 
