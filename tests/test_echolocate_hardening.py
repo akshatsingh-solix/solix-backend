@@ -30,7 +30,7 @@ def db():
 def _enrollment(eid, cid, email, provider="dry_run", steps=2, **extra):
     run(db().contacts.update_one({"id": cid}, {"$setOnInsert": {"id": cid, "email": email, "name": "Hard Ening", "verified_at": "2099-01-01T00:00:00+00:00",
                                                                "email_status": "valid"}}, upsert=True))
-    doc = {"id": eid, "contact_id": cid, "company_id": None, "sequence_id": "seq-h", "variant": "A", "step_index": 0, "status": "active", "provider": provider,
+    doc = {"id": eid, "contact_id": cid, "company_id": None, "sequence_id": "seq-h", "variant": "A", "step_index": 0, "status": "active", "provider": provider, "approved_by": "reviewer@example.com",
            "opener": "Opening line.", "steps": [{"subject": f"s{i}", "body": f"b{i}", "day": i * 3} for i in range(steps)], "history": [], **extra}
     run(db().enrollments.insert_one(dict(doc)))
     return doc
@@ -336,7 +336,7 @@ import linkedin  # noqa: E402
 
 def _li_enrollment(eid, cid, url):
     run(db().contacts.insert_one({"id": cid, "email": f"{cid}@initech.example", "name": "Link Din", "first_name": "Link", "linkedin_url": url}))
-    run(db().enrollments.insert_one({"id": eid, "contact_id": cid, "company_id": None, "sequence_id": "li-seq", "variant": "A", "step_index": 0, "status": "scheduled",
+    run(db().enrollments.insert_one({"id": eid, "contact_id": cid, "company_id": None, "sequence_id": "li-seq", "variant": "A", "step_index": 0, "status": "scheduled", "approved_by": "reviewer@example.com",
                                      "channel": "linkedin", "provider": "dripify", "campaign": "camp-li", "opener": "Opening.", "steps": [{"day": 0, "subject": "", "body": "x"}],
                                      "history": []}))
     return run(db().enrollments.find_one({"id": eid}, {"_id": 0}))

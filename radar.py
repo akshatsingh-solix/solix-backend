@@ -6,7 +6,7 @@ import io
 import logging
 import os
 from datetime import datetime, timedelta, timezone
-from typing import Dict, List, Literal, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -610,6 +610,9 @@ class TerritoriesIn(BaseModel):
     named_accounts: List[Dict[str, str]] = Field(default_factory=list, max_length=2000)
     rep_territory: Dict[str, str] = Field(default_factory=dict)
     rep_emails: Dict[str, str] = Field(default_factory=dict)
+    # Optional so an older client that doesn't send them leaves them as they are.
+    roster: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=500)
+    open_seats: Optional[List[Dict[str, Any]]] = Field(default=None, max_length=200)
 
 
 @router.post("/accounts/{company_id}/people", dependencies=[can_work])
@@ -761,9 +764,14 @@ async def get_territories():
     return await rs.territories()
 
 
+@router.get("/atlas")
+async def get_atlas():
+    return await rs.atlas_view()
+
+
 @router.put("/territories", dependencies=[admin_only])
 async def put_territories(body: TerritoriesIn, user: dict = Depends(get_current_admin)):
-    values = body.model_dump()
+    values = {k: v for k, v in body.model_dump().items() if v is not None}
     values["named_accounts"] = [{"match": (n.get("match") or "").strip().lower(), "rep": (n.get("rep") or "").strip()} for n in values["named_accounts"] if (n.get("match") or "").strip() and (n.get("rep") or "").strip()]
     values["rep_emails"] = {k.strip(): v.strip().lower() for k, v in values["rep_emails"].items() if k.strip() and v.strip()}
     saved = await rs.save_territories(values)

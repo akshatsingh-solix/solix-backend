@@ -93,6 +93,149 @@ async def save_territories(values: dict) -> dict:
     return await territories()
 
 
+async def ensure_territory_atlas() -> Optional[dict]:
+    """Once per database: the saved territory table and Sales team are brought up to the territory atlas
+    (radar_model.ATLAS_AS_OF). Renamed people keep their email; people who left hand their manual accounts and leads
+    to whoever covers for them. Everything replaced is kept in the migration record, so it can be put back by hand.
+    Returns what changed, or None when it already ran."""
+    db = _db()
+    flag = f"territory_atlas_{rm.ATLAS_AS_OF}"
+    if await db.settings.find_one({"key": "migrations", flag: {"$exists": True}}, {"_id": 1}):
+        return None
+    before_doc = await db.settings.find_one({"key": "territories"}, {"_id": 0}) or {}
+    current = await territories()
+    after = rm.apply_atlas(current)
+    await db.settings.update_one({"key": "territories"}, {"$set": {**after, "updated_at": now_iso()}}, upsert=True)
+
+    previous_team = await sales_team()
+    members, seen = [], set()
+    by_name = {}
+    for m in previous_team:
+        name = (m.get("name") or "").strip()
+        if name in rm.DEPARTED:
+            continue
+        name = rm.RENAMED.get(name, name)
+        email = (m.get("email") or "").lower()
+        if not email or email in seen:
+            continue
+        seen.add(email)
+        members.append({**m, "name": name, "email": email})
+        by_name[name.lower()] = email
+    added = []
+    for p in rm.ROSTER:
+        if p["role"] in (*rm.OWNER_ROLES, "overlay", "bdr") and p["name"].lower() not in by_name:
+            email = (after.get("rep_emails") or {}).get(p["name"]) or rm.rep_email_guess(p["name"])
+            if email in seen:
+                continue
+            members.append({"name": p["name"], "email": email})
+            seen.add(email)
+            by_name[p["name"].lower()] = email
+            added.append(p["name"])
+    await db.settings.update_one({"key": "team"}, {"$set": {"members": members, "updated_at": now_iso()}}, upsert=True)
+
+    # Work held by people who left moves to whoever covers for them; a renamed person's accounts show the new name.
+    handed = {}
+    for old, new in rm.DEPARTED.items():
+        old_email = next((m["email"].lower() for m in previous_team if (m.get("name") or "").strip() == old and m.get("email")), None)
+        new_email = by_name.get(new.lower())
+        n = 0
+        if old_email and new_email:
+            n += (await db.companies.update_many({"owner": old_email}, {"$set": {"owner": new_email, "owner_name": new, "updated_at": now_iso()}})).modified_count
+            n += (await db.leads.update_many({"owner": old_email}, {"$set": {"owner": new_email, "updated_at": now_iso()}})).modified_count
+        n += (await db.companies.update_many({"owner_name": old}, {"$set": {"owner_name": new, **({"owner": new_email} if new_email else {})}})).modified_count
+        if n:
+            handed[old] = {"to": new, "records": n}
+    for old, new in rm.RENAMED.items():
+        await db.companies.update_many({"owner_name": old}, {"$set": {"owner_name": new}})
+
+    summary = {"at": now_iso(), "previous_territories": before_doc, "previous_members": previous_team, "added_people": added, "handed_over": handed}
+    await db.settings.update_one({"key": "migrations"}, {"$set": {flag: summary}}, upsert=True)
+    cache.bump("radar_ctx")
+    return summary
+
+
+async def bdr_for(owner_name: Optional[str], owner_email: Optional[str] = None) -> Optional[dict]:
+    """The BDR who supports an account owner, from the territory roster (spec step 16, BDR auto-assign)."""
+    terr, members = await territories(), await team_members()
+    name = (owner_name or "").strip()
+    if not name and owner_email:
+        name = next((m.get("name") for m in members if (m.get("email") or "").lower() == owner_email.lower()), "") or ""
+    person = next((p for p in terr.get("roster") or [] if p.get("name") == name), None)
+    bdr = (person or {}).get("bdr")
+    if not bdr:
+        return None
+    return {"name": bdr, "email": rep_email(bdr, terr, members)}
+
+
+REGION_LABELS = {"USA": "United States", "Canada": "Canada", "Europe & UK": "Europe and UK", "MEA": "Middle East and Africa", "APAC": "Asia Pacific",
+                 "LATAM": "Latin America"}
+
+
+async def atlas_view() -> dict:
+    """Who covers where, from the live territory table: each region's lead and people, the states and countries each
+    person holds, named accounts, open seats, the accounts each person owns today, and what would stop routing or
+    sending from working (a routed rep with no email, a rep missing from the roster)."""
+    terr, members = await territories(), await team_members()
+    roster = terr.get("roster") or []
+    by_name = {p["name"]: p for p in roster}
+    owned: dict = {}
+    async for row in _db().companies.aggregate([
+        {"$match": {"owner_name": {"$ne": None}}},
+        {"$group": {"_id": "$owner_name", "accounts": {"$sum": 1}, "strong": {"$sum": {"$cond": [{"$eq": ["$strength", "Strong"]}, 1, 0]}},
+                    "interim": {"$sum": {"$cond": [{"$eq": ["$route_basis", "interim"]}, 1, 0]}}}},
+    ]):
+        owned[row["_id"]] = {k: row[k] for k in ("accounts", "strong", "interim")}
+    needs_routing = await _db().companies.count_documents({"route_basis": "needs_routing"})
+
+    states: dict = {}
+    for st, rep in (terr.get("us_states") or {}).items():
+        states.setdefault(rep, []).append(st)
+    split = terr.get("ca_split") or {}
+    for side, label in (("north", "N. CA"), ("south", "S. CA")):
+        if split.get(side):
+            states.setdefault(split[side], []).append(label)
+    countries: dict = {}
+    for c, rep in (terr.get("countries") or {}).items():
+        countries.setdefault(rep, []).append(c)
+    named: dict = {}
+    for n in terr.get("named_accounts") or []:
+        named.setdefault(n.get("rep"), []).append(n.get("match"))
+
+    def person(name: str) -> dict:
+        p = by_name.get(name) or {"name": name, "role": "ae"}
+        return {**p, "states": sorted(states.get(name, [])), "countries": sorted(countries.get(name, [])), "named": named.get(name, []),
+                "email": rep_email(name, terr, members), **owned.get(name, {"accounts": 0, "strong": 0, "interim": 0})}
+
+    routed = set(states) | set(countries) | set(named) | set((terr.get("territory_owners") or {}).values())
+    regions = []
+    for key in rm.TERRITORY_ORDER:
+        if key == "Unrouted":
+            continue
+        lead = (terr.get("territory_owners") or {}).get(key)
+        names = [p["name"] for p in roster if p.get("role") != "gvp" and (p.get("region") == key or key in (p.get("also") or []))]
+        names += [n for n in routed if n not in names and (terr.get("rep_territory") or {}).get(n) == key]
+        if lead and lead not in names:
+            names.insert(0, lead)
+        names.sort(key=lambda n: (n != lead, {"vp": 0, "named": 1, "ae": 2, "overlay": 3, "bdr": 4}.get((by_name.get(n) or {}).get("role"), 2), n))
+        regions.append({"key": key, "label": REGION_LABELS.get(key, key), "lead": lead, "people": [person(n) for n in names],
+                        "open_seats": [s for s in terr.get("open_seats") or [] if s.get("region") == key]})
+
+    warnings = []
+    for name in sorted(n for n in routed if n):
+        if not rep_email(name, terr, members):
+            warnings.append({"level": "fail", "text": f"{name} gets accounts but has no email in Settings → Sales team, so their accounts show as unassigned."})
+        if roster and name not in by_name:
+            warnings.append({"level": "warn", "text": f"{name} is in the routing rules but not on the roster."})
+    for s in terr.get("open_seats") or []:
+        warnings.append({"level": "warn" if s.get("pending") else "info", "text": f"Open seat: {s['seat']}. {s.get('note') or ''}".strip()})
+    if needs_routing:
+        warnings.append({"level": "warn", "text": f"{needs_routing} account(s) need routing: no rule places them."})
+    gvp = next((p for p in roster if p.get("role") == "gvp"), None)
+    return {"as_of": terr.get("atlas_as_of"), "gvp": gvp, "regions": regions, "warnings": warnings, "needs_routing": needs_routing,
+            "ca_split": split, "bdrs": [p for p in roster if p.get("role") == "bdr"],
+            "departed": [{"name": k, "covered_by": v} for k, v in rm.DEPARTED.items()]}
+
+
 async def team_members() -> list:
     doc = await _db().settings.find_one({"key": "team"}, {"_id": 0}) or {}
     members = list(doc.get("members") or [])
@@ -397,14 +540,16 @@ def _website_intent(leads: list) -> Optional[dict]:
 
 def _compute(company: dict, signals: list, research: Optional[dict], pending: bool, leads: list, terr: dict, members: list, settings: dict, half_life: float) -> dict:
     roll = rm.rollup(signals, half_life_days=half_life, weights=settings.get("weights") or None, website=_website_intent(leads), research=research)
-    update = {**roll, "countries": sorted({s["country"] for s in signals if s.get("country")}), "states": sorted({s["state"] for s in signals if s.get("state")}),
+    # When the account reached its current tier: the Priority service level (24 h to outreach) counts from here.
+    since = company.get("strength_since") if roll.get("strength") == company.get("strength") and company.get("strength_since") else now_iso()
+    update = {**roll, "strength_since": since, "countries": sorted({s["country"] for s in signals if s.get("country")}), "states": sorted({s["state"] for s in signals if s.get("state")}),
               **rm.size_view(company, settings.get("segments")),
               "lead_ids": sorted({l["id"] for l in leads} | set(company.get("lead_ids") or [])), "recomputed_at": now_iso(), "updated_at": now_iso()}
     if research:
         update.update({"research_id": research["id"], "research_score": research.get("score"), "research_verdict": research.get("verdict"), "research_status": research.get("status"), "research_at": research.get("created_at")})
     # Routing: HQ when known, else the majority of the signals' locations. A person's choice wins.
     r = rm.route_company(company["name"], signals, company.get("hq"), terr)
-    update.update({"territory": r["territory"], "route_basis": r["basis"], "route_rep": r["rep"]})
+    update.update({"territory": r["territory"], "route_basis": r["basis"], "route_rep": r["rep"], "route_seat": r.get("seat")})
     if company.get("owner_basis") != "manual":
         email = rep_email(r["rep"], terr, members)
         update.update({"owner": email, "owner_name": r["rep"], "owner_basis": r["basis"]})

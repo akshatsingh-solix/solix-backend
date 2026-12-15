@@ -104,13 +104,15 @@ async def _detect(settings: dict) -> dict:
 
 async def _qualify(settings: dict) -> dict:
     floor = float(settings.get("min_account_score") or 0)
-    (above, ready, drafts, approved, researching, held) = await asyncio.gather(
+    (above, ready, drafts, approved, researching, held, waiting) = await asyncio.gather(
         _count("companies", {"score": {"$gte": floor}, "excluded_reason": None}),
         _count("companies", {"status": "ready"}),
         _count("radar_research", {"status": "draft"}),
         _count("radar_research", {"status": "approved"}),
         _count("radar_research", {"status": {"$in": ["queued", "running"]}}),
         _count("companies", {"signal_count": {"$gt": 0}, "score": {"$lt": floor}, "excluded_reason": None}),
+        # Spec service level: a Priority (Strong) account is in outreach within 24 hours of reaching the tier.
+        _count("companies", {"strength": "Strong", "excluded_reason": None, "status": {"$in": ["new", "researching", "ready"]}, "strength_since": {"$lte": _ago(24)}}),
     )
     return {
         "metrics": [
@@ -120,10 +122,13 @@ async def _qualify(settings: dict) -> dict:
             {"key": "held", "label": "Held under the floor", "value": held, "sub": "kept on watch, never sent", "link": "/admin/radar?tab=all"},
         ],
         "gates": [
-            _gate("G3", "Confidence", f"Verified business email, name, title, lawful basis, a signal and an account score of {int(floor)}+",
+            _gate("G3", "Confidence", f"Verified business email, name, buyer-role title, lawful basis, company size, a signal and an account score of {int(floor)}+",
                   "ok" if floor else "warn", f"score floor {int(floor)}" if floor else "no score floor set", "/admin/outbound?tab=compliance"),
+            _gate("SLA", "Priority in 24 h", "A Strong account is in outreach within 24 hours of reaching the tier",
+                  "warn" if waiting else "ok", f"{waiting} Strong account(s) waiting over 24 hours" if waiting else "none waiting", "/admin/radar?tab=todo"),
         ],
-        "todo": [t for t in (_todo("Deep dives waiting for review", drafts, "/admin/radar?tab=review"),) if t],
+        "todo": [t for t in (_todo("Deep dives waiting for review", drafts, "/admin/radar?tab=review"),
+                             _todo("Strong accounts not in outreach after 24 hours", waiting, "/admin/radar?tab=todo")) if t],
     }
 
 
@@ -229,14 +234,19 @@ async def _respond(settings: dict) -> dict:
 async def _learn(settings: dict) -> dict:
     last = await _db().ops_runs.find_one({"job": "learn"}, {"_id": 0, "started_at": 1, "status": 1, "counts": 1}, sort=[("started_at", -1)])
     outcomes = await _count("companies", {"status": {"$in": ["replied", "meeting_booked", "opportunity", "won", "lost", "not_a_fit"]}})
+    state = await _db().settings.find_one({"key": "learning"}, {"_id": 0, "proposal": 1, "auto_apply": 1}) or {}
+    pending = (state.get("proposal") or {}).get("status") == "pending" and (state.get("proposal") or {}).get("weights")
+    gate_state = "warn" if pending else ("ok" if outcomes >= 20 else "off")
+    detail = ("a weight change is waiting for your review" if pending else
+              ("auto-apply on" if state.get("auto_apply") else "changes wait for a person") if outcomes >= 20 else f"{max(0, 20 - outcomes)} more outcome(s) before it starts")
     return {
         "metrics": [
             {"key": "outcomes", "label": "Accounts with an outcome", "value": outcomes, "sub": "learning needs 20", "link": "/admin/radar"},
         ],
-        "gates": [_gate("L1", "Weights reviewed", "Signal weights re-learn on Mondays once 20 outcomes exist",
-                        "ok" if outcomes >= 20 else "off", "active" if outcomes >= 20 else f"{max(0, 20 - outcomes)} more outcome(s) before it starts")],
-        "todo": [],
+        "gates": [_gate("L1", "Weights reviewed", "Signal weights re-learn on Mondays once 20 outcomes exist; a person approves each change", gate_state, detail)],
+        "todo": [t for t in (_todo("Signal-weight change to review", len(pending or {}), "/admin/pipeline?learn=1", "warn"),) if t] if pending else [],
         "last_run": (last or {}).get("started_at"),
+        "proposal": state.get("proposal") if pending else None,
     }
 
 
