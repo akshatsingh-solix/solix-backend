@@ -10,8 +10,11 @@
  * Before consent nothing is written to the browser (except markhub_internal, which staff set on purpose with
  * ?solix_internal=1). Global Privacy Control: the visitor's network is never looked up with third-party providers.
  *
- * After consent: an anonymous visitor id (renewed after 13 months), and page views, engaged reading (45s active), deep scroll (75%),
- * demo/contact/trial clicks, resource views, PDF downloads (by file) and lead-form views, batched to /api/track.
+ * After consent: an anonymous visitor id (renewed after 13 months), and the same journey the prototype site records:
+ * page views, engaged reading (45s active, with the seconds), deep scroll (75%), demo/contact/trial clicks (by kind),
+ * pricing interest, site searches (?s=), resource views, PDF downloads (by file), lead-form views and the visitor
+ * pressing send on a form, batched to /api/track. Every beacon carries the site's host and origin, so MarkHub keeps
+ * www.solix.com journeys apart from the prototype's and links each step to the page on www.solix.com.
  * Adds a hidden "markhub_visitor_id" field to every form, so the WordPress plugin can link the submission to the
  * visitor's browsing. ?solix_internal=1 marks this browser as Solix staff (kept out of every metric).
  *
@@ -28,6 +31,7 @@
   "use strict";
   if (window.markhub && window.markhub.loaded) return;
 
+  var TAG_VERSION = "2.0.0";
   var cfg = window.markhubConfig || {};
   var script = document.currentScript || document.querySelector('script[src*="/api/markhub.js"]');
   var API = (cfg.api || (script && script.src ? script.src.replace(/\/api\/markhub\.js.*$/, "") : "")).replace(/\/$/, "");
@@ -208,6 +212,8 @@
     for (var k in touch) if (touch[k]) c[k] = touch[k];
     c.lang = (document.documentElement.lang || "en").slice(0, 8);
     c.site = location.host;
+    c.origin = (location.origin + BASE).slice(0, 200); // where this site's pages live, for links in MarkHub
+    c.v = TAG_VERSION;
     if (testSite) c.test = 1;
     if (gpc) c.gpc = 1; // Global Privacy Control: no third-party lookup of the visitor's network
     if (get("localStorage", INTERNAL_KEY) === "1") c.internal = 1;
@@ -243,7 +249,14 @@
   }
 
   // --- what gets tracked -----------------------------------------------------------------------------------------
-  var CTA_RX = /\/(products\/request-demo|company\/contact-sales|company\/contact-us)\b|free-trial|request-demo|contact-sales/i;
+  var CTA_RX = /\/(products\/request-demo|company\/contact-sales|company\/contact-us)\b|free-trial|get-started|request-demo|contact-sales|\/ai\/signup\b|\/signup\b/i;
+  var PRICING_RX = /\/pricing\b|[?&#]pricing\b/i;
+  // The kind of call to action, as the prototype names them: demo, trial or contact.
+  function ctaKind(href) {
+    if (/request-demo|demo/i.test(href)) return "demo";
+    if (/free-trial|get-started|signup/i.test(href)) return "trial";
+    return "contact";
+  }
   var LEAD_FORM_RX = /demo_email|cts_email|new_email|email/;
   var started = false;
 
@@ -288,7 +301,7 @@
     ["mousemove", "keydown", "scroll", "touchstart"].forEach(function (e) { window.addEventListener(e, bump, { passive: true }); });
     var tick = setInterval(function () {
       if (document.visibilityState === "visible" && Date.now() - last < 15000) active += 5;
-      if (!engagedSent && active >= 45) { engagedSent = true; track("engaged"); }
+      if (!engagedSent && active >= 45) { engagedSent = true; track("engaged", { seconds: String(active) }); }
       if (engagedSent && scrollSent) clearInterval(tick);
     }, 5000);
     window.addEventListener("scroll", function () {
@@ -299,6 +312,20 @@
   }
 
   var wired = false;
+  var lastSent = { form: null, at: 0 };
+
+  // The visitor pressed send on a lead form: a journey step (no points; the WordPress plugin's copy of the accepted
+  // submission is what scores). Sent at once, since a full-page form leaves the page.
+  function formSent(f) {
+    if (!f || f.tagName !== "FORM") return;
+    var names = Array.prototype.map.call(f.querySelectorAll("input[name]"), function (x) { return x.name; }).join(" ");
+    if (!LEAD_FORM_RX.test(names) || /search/i.test(f.className + " " + (f.id || ""))) return;
+    var id = f.id || f.getAttribute("name") || "form", now = Date.now();
+    if (lastSent.form === f && now - lastSent.at < 3000) return; // the click and the submit of one send
+    lastSent = { form: f, at: now };
+    track("form_submit", { form: id.slice(0, 60) });
+    flush(true);
+  }
 
   function start() {
     if (started || !granted()) return;
@@ -306,18 +333,36 @@
     saveTouch();
     session = sessionId();
     if (session.fresh) track("session_start");
-    track(/^\/resources\//.test(sitePath(location.pathname)) ? "resource_view" : "page_view", { title: (document.title || "").slice(0, 150) });
+    var here = sitePath(location.pathname), title = (document.title || "").slice(0, 150);
+    track(/^\/resources\//.test(here) ? "resource_view" : "page_view", { title: title });
+    // WordPress site search lands on /?s=<query>: the words a visitor searched are a journey step of their own.
+    var q = new URLSearchParams(location.search).get("s");
+    if (q && q.trim()) track("search", { q: q.trim().slice(0, 120) });
+    if (PRICING_RX.test(here)) track("pricing_intent", { title: title });
     stampForms();
     if (wired) return; // consent withdrawn and given again: the listeners below are already in place
     wired = true;
     watchForms();
     watchReading();
-    document.addEventListener("submit", function () { if (started) stampForms(); }, true);
+    document.addEventListener("submit", function (e) {
+      if (!started) return;
+      stampForms();
+      formSent(e.target);
+    }, true);
+    // Most solix.com forms are sent by jQuery from a button click, without a submit event.
+    document.addEventListener("click", function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button, input[type="submit"], input[type="button"], a[role="button"]') : null;
+      var f = b && b.closest ? b.closest("form") : null;
+      if (!f || !started) return;
+      var t = (b.getAttribute("type") || "").toLowerCase();
+      if (t === "submit" || /submit|send|download|request|register|subscribe|get started|sign up/i.test((b.value || b.textContent || "").trim())) formSent(f);
+    }, true);
     document.addEventListener("click", function (e) {
       var a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
       if (!a) return;
       var href = a.getAttribute("href") || "";
-      if (CTA_RX.test(href)) track("cta_click", { cta: (a.textContent || "").trim().slice(0, 60), to: href.slice(0, 150) });
+      if (CTA_RX.test(href)) track("cta_click", { cta: ctaKind(href), label: (a.textContent || "").trim().slice(0, 60), to: href.slice(0, 150) });
+      else if (PRICING_RX.test(href)) track("pricing_intent", { label: (a.textContent || "").trim().slice(0, 60), to: href.slice(0, 150) });
       else if (/\.pdf(\?|#|$)/i.test(href)) {
         // The file's own path (/documents/<kind>/<slug>.pdf) is what the page map knows the product of.
         var filePath = "";

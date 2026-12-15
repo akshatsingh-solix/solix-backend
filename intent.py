@@ -65,7 +65,8 @@ async def get_scoring_settings() -> dict:
 
 
 def _touch(ctx: dict, landing: Optional[str]) -> dict:
-    return {
+    import tracking_sites
+    return {**tracking_sites.stamp(ctx),
         "utm_source": _s(ctx.get("utm_source"), 80), "utm_medium": _s(ctx.get("utm_medium"), 80),
         "utm_campaign": _s(ctx.get("utm_campaign"), 120), "utm_term": _s(ctx.get("utm_term"), 120),
         "utm_content": _s(ctx.get("utm_content"), 120),
@@ -105,6 +106,10 @@ async def track(request: Request):
     except Exception:  # noqa: BLE001 - never affects tracking
         logger.exception("internal traffic check failed")
     visitor = await ingest(vid, sid or "none", events[:MAX_EVENTS], ctx, internal=internal)
+    try:  # which sites are sending beacons, and with which tag version (Admin > Dashboard > Tracking by site)
+        await _note_site(ctx, visitor)
+    except Exception:  # noqa: BLE001 - never affects tracking
+        logger.exception("tracking site note failed")
     try:  # which organisation's network this consenting visitor is on (Radar "visit" signal); the address is never stored.
         # Not for a visitor whose browser sends Global Privacy Control: the lookup uses third-party providers.
         import radar_visitors
@@ -115,9 +120,25 @@ async def track(request: Request):
     return Response(status_code=204)
 
 
+async def _note_site(ctx: dict, visitor: dict) -> None:
+    """One small record per sending host: when it last sent, which tag version, so MarkHub can show that a site's
+    tracking is live (or silent) without scanning events."""
+    import tracking_sites
+    site = tracking_sites.stamp(ctx)
+    host = site.get("host") or "(no host: prototype before Dec 2026)"
+    now = now_iso()
+    await db.tracking_sites.update_one({"host": host}, {
+        "$set": {"site": site["site"], "origin": site.get("origin"), "last_at": now,
+                 **({"tag": _s(ctx.get("v"), 20)} if ctx.get("v") else {}),
+                 **({} if visitor.get("internal") else {"last_external_at": now})},
+        "$setOnInsert": {"first_at": now}, "$inc": {"beacons": 1}}, upsert=True)
+
+
 async def ingest(vid: str, sid: str, events: list, ctx: dict, internal: Optional[dict] = None) -> dict:
+    import tracking_sites
     settings = await get_scoring_settings()
     now = now_iso()
+    site = tracking_sites.stamp(ctx)
     visitor = await db.visitors.find_one({"id": vid}, {"_id": 0})
     new_visitor = visitor is None
     import internal_traffic
@@ -126,7 +147,7 @@ async def ingest(vid: str, sid: str, events: list, ctx: dict, internal: Optional
         visitor = {
             "id": vid, "created_at": now, "sessions": 0, "last_session": None, "product_scores": {}, "scored_at": now,
             "industries": {}, "events_count": 0, "pages_count": 0, "first_touch": _touch(ctx, None), "seen": [],
-            "lang": _s(ctx.get("lang"), 8), "lead_id": None, "candidate": False,
+            "lang": _s(ctx.get("lang"), 8), "lead_id": None, "candidate": False, "sites": [],
         }
     scores = scoring.decay_scores(visitor.get("product_scores") or {}, visitor.get("scored_at"), settings["half_life_days"])
     seen = deque(visitor.get("seen") or [], maxlen=SEEN_KEEP)
@@ -170,13 +191,16 @@ async def ingest(vid: str, sid: str, events: list, ctx: dict, internal: Optional
                 visitor["candidate"] = True
         docs.append({
             "id": str(uuid.uuid4()), "visitor_id": vid, "session_id": sid, "type": etype, "path": path,
-            "topics": topics, "points": points, "meta": meta, "at": now, "at_dt": datetime.now(timezone.utc),
+            "topics": topics, "points": points, "meta": meta, "at": now, "at_dt": datetime.now(timezone.utc), **site,
             **({"internal": True} if visitor.get("internal") or newly_internal else {}),
         })
     if docs:
         await db.events.insert_many(docs)
+    sites = [x for x in (visitor.get("sites") or []) if x in tracking_sites.SITES]
+    if site["site"] not in sites:
+        sites.append(site["site"])
     visitor.update({
-        "product_scores": scores, "scored_at": now, "last_seen": now, "seen": list(seen),
+        "sites": sites, "product_scores": scores, "scored_at": now, "last_seen": now, "seen": list(seen),
         "events_count": (visitor.get("events_count") or 0) + len(docs),
     })
     await db.visitors.update_one({"id": vid}, {"$set": visitor}, upsert=True)

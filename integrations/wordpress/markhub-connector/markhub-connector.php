@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       MarkHub Connector
  * Description:       Sends www.solix.com form submissions (demo, contact sales, trials, gated downloads, partner, newsletter) to MarkHub, server to server, so every lead lands in the MarkHub inbox, gets scored and is linked to the visitor's browsing.
- * Version:           1.3.0
+ * Version:           1.4.0
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Solix Technologies
@@ -29,6 +29,11 @@
  *   never counted as leads, never alerted or sent on. Override with define('MARKHUB_ENVIRONMENT', 'production')
  *   or 'staging' in wp-config.php. A WordPress installed in a sub-folder (http://10.0.0.5/solix.com/) is handled:
  *   page paths are sent relative to the install, so product mapping works the same as on the live site.
+ * - Tracking tag (1.4): "Load the MarkHub tracking tag" (or define('MARKHUB_LOAD_TAG', true)) adds MarkHub's tag
+ *   (<api>/api/markhub.js) to every page, so visitor journeys are recorded without a Google Tag Manager change. Leave
+ *   it off if GTM already loads the tag (loading both is harmless: the tag runs once). The tag still tracks nothing
+ *   until the visitor accepts Analytics in the CookieYes banner. It is excluded from WP Rocket's "delay JavaScript"
+ *   so it is ready when the visitor answers the banner; it is async and never blocks the page.
  */
 
 if (!defined('ABSPATH')) {
@@ -50,8 +55,41 @@ function markhub_connector_settings()
         'api' => rtrim(defined('MARKHUB_API_URL') ? MARKHUB_API_URL : (isset($o['api']) ? $o['api'] : ''), '/'),
         'key' => defined('MARKHUB_INTAKE_KEY') ? MARKHUB_INTAKE_KEY : (isset($o['key']) ? $o['key'] : ''),
         'enabled' => defined('MARKHUB_ENABLED') ? (bool) MARKHUB_ENABLED : !empty($o['enabled']),
+        'tag' => defined('MARKHUB_LOAD_TAG') ? (bool) MARKHUB_LOAD_TAG : !empty($o['tag']),
     );
 }
+
+// --- The tracking tag (optional; the alternative to a Google Tag Manager tag) -----------------------------------
+
+/** The tag's address, or '' when the switch is off or no API address is set. */
+function markhub_connector_tag_src()
+{
+    $s = markhub_connector_settings();
+    return ($s['tag'] && $s['api'] && preg_match('#^https?://#i', $s['api'])) ? $s['api'] . '/api/markhub.js' : '';
+}
+
+add_action('wp_head', function () {
+    if (is_admin()) {
+        return;
+    }
+    $src = markhub_connector_tag_src();
+    if ($src) {
+        // data-no-optimize / data-no-minify: left alone by WP Rocket and most optimisers.
+        echo '<script src="' . esc_url($src) . '" async data-no-optimize="1" data-no-minify="1" data-cfasync="false"></script>' . "\n";
+    }
+}, 1);
+
+// WP Rocket's "delay JavaScript" would hold the tag back until the first click, which can be the banner itself.
+add_filter('rocket_delay_js_exclusions', function ($list) {
+    $list = is_array($list) ? $list : array();
+    $list[] = '/api/markhub.js';
+    return $list;
+});
+add_filter('rocket_exclude_defer_js', function ($list) {
+    $list = is_array($list) ? $list : array();
+    $list[] = '/api/markhub.js';
+    return $list;
+});
 
 /** The hosts that are the live site. Anything else is a sandbox or staging copy unless MARKHUB_ENVIRONMENT says so. */
 const MARKHUB_PRODUCTION_HOSTS = array('www.solix.com', 'solix.com');
@@ -553,6 +591,7 @@ add_action('admin_init', function () {
                 // An empty key field keeps the saved key (it is never printed back into the page).
                 'key' => !empty($in['key']) ? sanitize_text_field($in['key']) : (isset($old['key']) ? $old['key'] : ''),
                 'enabled' => !empty($in['enabled']) ? 1 : 0,
+                'tag' => !empty($in['tag']) ? 1 : 0,
             );
         },
     ));
@@ -623,6 +662,11 @@ function markhub_connector_page()
                         <p class="description">The value of WP_INTAKE_SECRET in MarkHub's environment.</p></td></tr>
                 <tr><th scope="row">Forward submissions</th>
                     <td><label><input type="checkbox" name="<?php echo esc_attr(MARKHUB_OPT); ?>[enabled]" value="1" <?php checked(!empty($o['enabled']) || (defined('MARKHUB_ENABLED') && MARKHUB_ENABLED)); ?>> On</label></td></tr>
+                <tr><th scope="row">Load the MarkHub tracking tag</th>
+                    <td><label><input type="checkbox" name="<?php echo esc_attr(MARKHUB_OPT); ?>[tag]" value="1" <?php checked($s['tag']); ?> <?php disabled(defined('MARKHUB_LOAD_TAG')); ?>> On</label>
+                        <p class="description">Records visitor journeys (pages, reading, downloads, demo and trial clicks) on every page, once the
+                            visitor accepts Analytics in the CookieYes banner. Not needed if Google Tag Manager already loads
+                            <code>/api/markhub.js</code>.<?php if (markhub_connector_tag_src()) : ?> Loading: <code><?php echo esc_html(markhub_connector_tag_src()); ?></code><?php endif; ?></p></td></tr>
             </table>
             <?php submit_button(); ?>
         </form>

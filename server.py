@@ -262,6 +262,7 @@ async def on_startup():
         db.events.create_index([("type", 1), ("at", -1)]),
         # Raw events expire after 180 days to keep the free database tier small.
         db.events.create_index("at_dt", expireAfterSeconds=180 * 86400),
+        db.tracking_sites.create_index("host", unique=True),  # one row per website host sending beacons
         db.content.create_index("id", unique=True),
         db.site_pages.create_index("url", unique=True),
         db.site_pages.create_index([("site", 1), ("modified", -1)]),
