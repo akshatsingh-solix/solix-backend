@@ -31,6 +31,7 @@ from outbound import router as outbound_router, webhooks as outbound_webhooks
 from compliance import router as compliance_router, public as outbound_public
 import ops
 import mcp_server
+import pipeline
 import internal_traffic
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -206,6 +207,7 @@ app.include_router(outbound_router)
 app.include_router(outbound_webhooks)
 app.include_router(outbound_public)
 app.include_router(compliance_router)
+app.include_router(pipeline.router)
 app.include_router(ops.router)
 app.include_router(ops.public)
 app.include_router(mcp_server.public)

@@ -225,3 +225,13 @@ Outbound → Overview (sends, bounce, replies, day-30 checklist); the dashboard
 outbound, and the account funnel from signal to won). The leads list filters
 `linked=radar|outbound|dnc` and `channel=outbound` open the leads behind each
 number.
+
+## 11. One view of the journey (Admin → Pipeline → Journey)
+
+`pipeline.py` reads every part above together, in the order a lead travels, for the Journey screen and the
+sidebar counts. Read-only; each block appears only for users who can see its feature.
+
+| Endpoint | What it returns |
+|---|---|
+| `GET /api/admin/pipeline` | The five spec stages plus the learning loop (numbers, gates G1–G11 and R1–R3 with their state, work waiting on a person), the control plane (sending mode, live-send switch, LIAs, watchdog, alerts) and every connector's sync state (Radar, website, Seamless.AI, verifier, Instantly, Dripify, DigiPrise, Slack, AI models) with when it last spoke |
+| `GET /api/admin/pipeline/badges` | Approvals, reply review, deep dives and form inbox waiting, for the sidebar |
