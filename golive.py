@@ -105,7 +105,7 @@ async def readiness() -> dict:
     no_email = [w for w in atlas["warnings"] if w["level"] == "fail"]
     checks.append(_check("sandbox", "territories", "Territories and rep emails", "fail" if no_email else "ok",
                          f"{len(no_email)} routed rep(s) without an email" if no_email else f"atlas {atlas.get('as_of') or 'set'}; every routed rep has an email",
-                         "Add the missing emails in Settings → Sales team so their accounts and replies reach them.", "/admin/radar?tab=territory"))
+                         "Add the missing emails in Settings → Sales people so their accounts and replies reach them.", "/admin/settings#sales-people"))
     checks.append(_check("sandbox", "routing", "Accounts placed", "warn" if atlas["needs_routing"] else "ok",
                          f"{atlas['needs_routing']} account(s) need routing" if atlas["needs_routing"] else "every account has a territory",
                          "Add a named account, state or country rule in Radar → Setup → Territories.", "/admin/radar?tab=setup"))

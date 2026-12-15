@@ -81,7 +81,7 @@ runs once (recorded in `settings{key:"migrations"}` as `territory_atlas_<date>`)
 * people who left (Matt Tobin, Akshay Kumar) come off the table and the Team list, and the accounts and
   leads they owned move to whoever covers their seat (Jason Russo, Samit Mandal);
 * people new to the atlas join the Team list with a first.last@solix.com address. **Confirm these in
-  Settings → Sales team**: the readiness check fails while a routed rep has no email;
+  Settings → Sales people**: the readiness check fails while a routed rep has no email;
 * the previous table and team are kept in the migration record so it can be reversed by hand.
 
 Named-account matching ignores case, accents, punctuation, "&"/"and", legal suffixes and a leading

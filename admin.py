@@ -142,7 +142,11 @@ async def get_team():
 
 
 @router.put("/team", dependencies=[Depends(require_roles("admin"))])
-async def put_team(body: Team):
+async def put_team(body: Team, user: dict = Depends(get_current_admin)):
+    """Replaces the whole list (older clients and scripts). Settings uses /api/admin/people, which hands a leaver's
+    accounts over first; changes made here are still written to the people log."""
+    import people
+    before = {m["email"].lower(): m for m in ((await db.settings.find_one({"key": "team"}, {"_id": 0}) or {}).get("members") or [])}
     seen, members = set(), []
     for m in body.members:
         email = m.email.lower()
@@ -150,6 +154,12 @@ async def put_team(body: Team):
             seen.add(email)
             members.append({"name": m.name.strip(), "email": email})
     await db.settings.update_one({"key": "team"}, {"$set": {"members": members, "updated_at": now_iso()}}, upsert=True)
+    for m in members:
+        if m["email"] not in before:
+            await people.log("added", user["email"], name=m["name"], email=m["email"], via="bulk save")
+    for email, m in before.items():
+        if email not in seen:
+            await people.log("removed", user["email"], name=m.get("name"), email=email, via="bulk save")
     cache.bump("radar_ctx")  # the Radar routes accounts to these names
     cache.bump("internal")  # team members count as internal traffic
     return {"members": members}

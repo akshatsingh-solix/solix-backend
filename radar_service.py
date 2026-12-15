@@ -140,6 +140,12 @@ async def ensure_territory_atlas() -> Optional[dict]:
         new_email = by_name.get(new.lower())
         n = 0
         if old_email and new_email:
+            import people
+            rows = [people.history_row("company", c, old_email, old, new_email, new, f"{old} left (territory atlas)", "system")
+                    async for c in db.companies.find({"owner": old_email}, {"_id": 0, "id": 1, "name": 1})]
+            rows += [people.history_row("lead", l, old_email, old, new_email, new, f"{old} left (territory atlas)", "system")
+                     async for l in db.leads.find({"owner": old_email}, {"_id": 0, "id": 1, "email": 1})]
+            await people.record_history(rows)
             n += (await db.companies.update_many({"owner": old_email}, {"$set": {"owner": new_email, "owner_name": new, "updated_at": now_iso()}})).modified_count
             n += (await db.leads.update_many({"owner": old_email}, {"$set": {"owner": new_email, "updated_at": now_iso()}})).modified_count
         n += (await db.companies.update_many({"owner_name": old}, {"$set": {"owner_name": new, **({"owner": new_email} if new_email else {})}})).modified_count
@@ -176,6 +182,7 @@ async def atlas_view() -> dict:
     person holds, named accounts, open seats, the accounts each person owns today, and what would stop routing or
     sending from working (a routed rep with no email, a rep missing from the roster)."""
     terr, members = await territories(), await team_members()
+    former = (await _db().settings.find_one({"key": "team"}, {"_id": 0, "former": 1}) or {}).get("former") or []
     roster = terr.get("roster") or []
     by_name = {p["name"]: p for p in roster}
     owned: dict = {}
@@ -223,7 +230,7 @@ async def atlas_view() -> dict:
     warnings = []
     for name in sorted(n for n in routed if n):
         if not rep_email(name, terr, members):
-            warnings.append({"level": "fail", "text": f"{name} gets accounts but has no email in Settings → Sales team, so their accounts show as unassigned."})
+            warnings.append({"level": "fail", "text": f"{name} gets accounts but has no email in Settings → Sales people, so their accounts show as unassigned."})
         if roster and name not in by_name:
             warnings.append({"level": "warn", "text": f"{name} is in the routing rules but not on the roster."})
     for s in terr.get("open_seats") or []:
@@ -233,7 +240,8 @@ async def atlas_view() -> dict:
     gvp = next((p for p in roster if p.get("role") == "gvp"), None)
     return {"as_of": terr.get("atlas_as_of"), "gvp": gvp, "regions": regions, "warnings": warnings, "needs_routing": needs_routing,
             "ca_split": split, "bdrs": [p for p in roster if p.get("role") == "bdr"],
-            "departed": [{"name": k, "covered_by": v} for k, v in rm.DEPARTED.items()]}
+            "departed": [{"name": k, "covered_by": v} for k, v in rm.DEPARTED.items()]
+                        + [{"name": f["name"], "covered_by": (f.get("successor") or {}).get("name")} for f in former if f.get("successor") and f["name"] not in rm.DEPARTED]}
 
 
 async def team_members() -> list:
@@ -247,12 +255,12 @@ async def team_members() -> list:
 
 
 async def sales_team() -> list:
-    """Settings → Sales team: the people accounts and leads are assigned to (staff logins aren't listed)."""
+    """Settings → Sales people: the people accounts and leads are assigned to (staff logins aren't listed)."""
     return list((await _db().settings.find_one({"key": "team"}, {"_id": 0}) or {}).get("members") or [])
 
 
 async def ensure_sales_team() -> bool:
-    """Once per database: Settings → Sales team becomes the Leads Radar's reps, replacing earlier names. The old
+    """Once per database: Settings → Sales people becomes the Leads Radar's reps, replacing earlier names. The old
     list is kept in the migration record; edits made afterwards in Settings are never overwritten."""
     db = _db()
     if await db.settings.find_one({"key": "migrations", "sales_team_radar_v1": {"$exists": True}}, {"_id": 1}):
@@ -654,8 +662,9 @@ async def _recompute_batch(ids: List[str], ctx: tuple) -> List[dict]:
         replies_by[rr["company_id"]].append(rr)
     import account_intel
     refresh = int(settings.get("refresh_days") or 30)
-    out, writes = [], []
+    out, writes, owner_moves = [], [], []
     import ops
+    import people
     for c in companies:
         await ops.breathe()
         update = _compute(c, signals[c["id"]], latest.get(c["id"]), c["id"] in pending, leads[c["id"]], terr, members, settings, half_life)
@@ -675,8 +684,12 @@ async def _recompute_batch(ids: List[str], ctx: tuple) -> List[dict]:
                     }
             update["journey_moves"] = ((c.get("journey_moves") or []) + [{"from": prev, "to": j["stage"], "at": now_iso()}])[-20:]
         writes.append(UpdateOne({"id": c["id"]}, {"$set": update, **push}))
+        if "owner" in update and (update["owner"] or None) != (c.get("owner") or None):
+            owner_moves.append(people.history_row("company", c, c.get("owner"), c.get("owner_name"), update["owner"], update.get("owner_name"),
+                                                  f"routing ({update.get('owner_basis') or 'unrouted'})", "radar"))
         out.append({**c, **update})
     await db.companies.bulk_write(writes, ordered=False)
+    await people.record_history(owner_moves)
     cache.bump("radar_companies")
     await _sync_lead_owners(out, leads)
     return out
@@ -688,13 +701,18 @@ async def _nothing() -> list:
 
 async def _sync_lead_owners(companies: List[dict], leads: dict) -> None:
     """The account owner works its unowned website leads; a lead someone else owns is flagged, never moved."""
-    writes, conflicts = [], {}
+    import people
+    writes, conflicts, lead_moves = [], {}, {}
     for company in companies:
         owner, mine = company.get("owner"), leads.get(company["id"]) or []
         if not owner or not mine:
             continue
         unowned = [l["id"] for l in mine if not l.get("owner")]
         if unowned:
+            for l in mine:
+                if not l.get("owner"):
+                    lead_moves.setdefault(l["id"], people.history_row("lead", l, None, None, owner, company.get("owner_name"),
+                                                                      f"owner of {company['name']} in the Radar", "radar"))
             entry = {"at": now_iso(), "by": "radar", "action": "owner", "detail": f"Owner → {owner} (owner of {company['name']} in the Radar)"}
             writes.append(UpdateMany({"id": {"$in": unowned}, "owner": {"$in": [None, ""]}}, {"$set": {"owner": owner}, "$push": {"history": {"$each": [entry], "$slice": -50}}}))
         for l in mine:
@@ -702,6 +720,7 @@ async def _sync_lead_owners(companies: List[dict], leads: dict) -> None:
                 conflicts[f"conflict:{l['id']}:{l['owner']}:{owner}"] = f"{l.get('email')} is owned by {l['owner']}, but its account {company['name']} belongs to {owner}. Agree who works it."
     if writes:
         await _db().leads.bulk_write(writes, ordered=False)
+        await people.record_history(lead_moves.values())
     if conflicts:  # each conflict is posted once
         known = {d["key"] async for d in _db().ops_outbox.find({"key": {"$in": list(conflicts)}}, {"_id": 0, "key": 1})}
         for key, text in conflicts.items():
@@ -826,6 +845,10 @@ async def patch_company(company: dict, body: dict, user: dict) -> dict:
     sets.update(await _confirm_edits(company, sets, user))
     sets["updated_at"] = now_iso()
     await _db().companies.update_one({"id": company["id"]}, {"$set": sets})
+    if "owner" in sets:
+        import people
+        await people.record_history([people.history_row("company", company, company.get("owner"), company.get("owner_name"), sets["owner"], sets.get("owner_name"),
+                                                         "changed by hand", user.get("email", "system"))])
     if notes:
         entries = [{"at": now_iso(), "by": user.get("email", "system"), "action": action, "detail": detail[:500]} for action, detail in notes]
         await _db().companies.update_one({"id": company["id"]}, {"$push": {"history": {"$each": entries, "$slice": -100}}})

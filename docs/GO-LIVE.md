@@ -117,10 +117,12 @@ Admin → **Settings**.
 - **Team logins**: a login per rep (*Sales*), one for whoever signs the
   Legitimate Interest Assessments (*Compliance*), and *Leadership (read-only)*
   for viewers.
-- **Sales team**: every rep's name and email, with names spelled exactly as in
+- **Sales people**: every rep's name and email, with names spelled exactly as in
   the Radar territory table (for example "Bo Deas"). This is how routed accounts
-  turn into emails and digests. Reps who don't log in can be given emails in
-  **Radar → Setup → Rep emails** instead.
+  turn into emails and digests. The confirmed Solix mailboxes are applied on first
+  start; anyone still on a first.last guess is flagged "unconfirmed". When someone
+  leaves, use **Hand over**: their accounts, leads, BDR links and territory move to
+  an existing rep or a new hire in one step, and the owner history is kept.
 - An account's owner also becomes the owner of its unowned website leads
   (logged on the lead). A lead already owned by someone else is never moved; it
   is flagged in Slack #conflicts (step 8).

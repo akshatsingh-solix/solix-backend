@@ -166,8 +166,8 @@ def test_migration_moves_a_live_database_once(isolated_app):
     assert terr["roster"] and terr["atlas_as_of"] == rm.ATLAS_AS_OF
     team = {m["name"]: m["email"] for m in run(rs.sales_team())}
     assert "Matt Tobin" not in team and team["Anil Kumar Ramiah"] == "anil.kumar@solix.com" and team["Custom Person"] == "custom@solix.com"
-    assert team["Mike Hamm"] == "mike.hamm@solix.com" and team["Wisnu Pranajaya"] == "wisnu.pranajaya@solix.com" and "Bill Enyart" in team
-    assert team["Miranda Fernandez"] == "miranda.fernandez@solix.com"  # BDRs are assignable (auto-assign on hand-off)
+    assert team["Mike Hamm"] == "mike.hamm@solix.com" and team["Wisnu Pranajaya"] == "wpranajaya@solix.com" and "Bill Enyart" in team
+    assert team["Miranda Fernandez"] == "miranda.f@solix.com"  # BDRs are assignable (auto-assign on hand-off)
     t1 = run(db.companies.find_one({"id": "t1"}))
     assert (t1["owner"], t1["owner_name"]) == ("jason.russo@solix.com", "Jason Russo")
     assert run(db.companies.find_one({"id": "t2"}))["owner_name"] == "Anil Kumar Ramiah"

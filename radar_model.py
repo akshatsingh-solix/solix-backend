@@ -349,8 +349,39 @@ ATLAS_NAMED = [
 ]
 
 
+# Confirmed mailboxes (sales leadership, Dec 2026). Not every address follows first.last, so these win over the guess.
+# Brenda Goldstein's is still the first.last guess until confirmed.
+ROSTER_EMAILS_AS_OF = "2026-12-15"
+ROSTER_EMAILS = {
+    "David Zuccolotto": "david.zuccolotto@solix.com",
+    "Jason Russo": "jason.russo@solix.com",
+    "Bob Wright": "bob.wright@solix.com",
+    "Matt Long": "matt.long@solix.com",
+    "Anil Kumar Ramiah": "anil.kumar@solix.com",
+    "Samit Mandal": "samit.m@solix.com",
+    "Tracy Blackburn": "tracy.blackburn@solix.com",
+    "Andy Hebert": "andy.hebert@solix.com",
+    "Bo Deas": "bo.deas@solix.com",
+    "Hameed Hemmat": "hameed.hemmat@solix.com",
+    "Keith Lee": "keith.lee@solix.com",
+    "Steve Morris": "steven.morris@solix.com",
+    "Robert Hicks": "robert.hicks@solix.com",
+    "Alan Schneider": "alan.schneider@solix.com",
+    "Bill Enyart": "bill.enyart@solix.com",
+    "Mike Hamm": "mike.hamm@solix.com",
+    "Surbhi Maghan": "surbhi.maghan@solix.com",
+    "Ravi Summan": "ravi.summan@solix.com",
+    "Wisnu Pranajaya": "wpranajaya@solix.com",
+    "Ann-Sophie Pauli": "annsophie.p@solix.com",
+    "Miranda Fernandez": "miranda.f@solix.com",
+    "Marina Rincon": "marina.r@solix.com",
+}
+
+
 def rep_email_guess(name: str) -> str:
-    """Solix addresses follow first.last@solix.com; a rep's real address can be set in Settings → Sales team."""
+    """A rep's mailbox: the confirmed one when known, else first.last@solix.com. Editable in Settings → Sales people."""
+    if name in ROSTER_EMAILS:
+        return ROSTER_EMAILS[name]
     return ".".join(re.sub(r"[^a-z]", "", part) for part in name.lower().split()) + "@solix.com"
 
 

@@ -578,7 +578,7 @@ def test_sales_team_becomes_the_radar_reps_once(client):
     assert run(rs.ensure_sales_team()) is True
     team = run(rs.sales_team())
     assert [m["name"] for m in team] == [n for n, _ in radar_model.SALES_REPS] and len(team) == 14
-    assert {"name": "Bo Deas", "email": "bo.deas@solix.com"} in team and {"name": "Samit Mandal", "email": "samit.mandal@solix.com"} in team
+    assert {"name": "Bo Deas", "email": "bo.deas@solix.com"} in team and {"name": "Samit Mandal", "email": "samit.m@solix.com"} in team
     assert run(_mock_db.settings.find_one({"key": "migrations"}))["sales_team_radar_v1"]["previous_members"] == old
     # Edits made afterwards in Settings are never overwritten.
     client.put("/api/admin/team", json={"members": [*team, {"name": "New Rep", "email": "new.rep@solix.com"}]})
