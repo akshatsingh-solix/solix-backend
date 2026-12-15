@@ -43,6 +43,12 @@ Either way the tag tracks nothing until the visitor accepts Analytics in the Coo
 hidden markhub_visitor_id field that links a form to the visitor's journey. With (b) the tag is excluded from
 WP Rocket's "delay JavaScript". MarkHub > Dashboard > Tracking by site shows when www.solix.com last sent a beacon.
 
+== Content tagging ==
+
+The plugin prints each page's WordPress post type and the names of its categories, tags and other taxonomy terms
+(window.markhubPage; no personal data). MarkHub uses them to type and map pages published since its page map was last
+rebuilt. Give new content meaningful categories/tags (product and industry names) so it is tagged correctly at once.
+
 == Sandbox and staging ==
 
 The plugin can be installed on a sandbox or staging copy, including one at an IP address or in a sub-folder

@@ -167,11 +167,16 @@ async def get_lead(lead_id: str):
         _linked(lead))
     timeline = [{"kind": "form", "at": s["created_at"], "type": s["type"], "detail": s.get("interest") or s.get("resource") or s.get("message"), "source_page": s.get("source_page")} for s in subs]
     timeline += [{"kind": "event", "at": e["at"], "type": e["type"], "path": e.get("path"), "topics": e.get("topics"), "points": e.get("points"), "meta": e.get("meta"),
-                  "site": tracking_sites.site_of(e), "url": tracking_sites.page_url(e), "session": e.get("session_id")} for e in events]
+                  "site": tracking_sites.site_of(e), "url": tracking_sites.page_url(e), "session": e.get("session_id"),
+                  "content_type": e.get("content_type"), "stage": e.get("stage")} for e in events]
     timeline += [{"kind": "stage", "at": h["at"], "type": h["stage"], "detail": h.get("reason"), "by": h.get("by")} for h in lead.get("stage_history") or []]
     timeline += [{"kind": "email", "at": d["created_at"], "type": f"asset_{d['status']}", "detail": d.get("title"), "meta": {"attached": d.get("attached"), "reason": d.get("detail")}} for d in deliveries]
     timeline += [{"kind": "activity", "at": h["at"], "type": h.get("action"), "detail": h.get("detail"), "by": h.get("by")} for h in lead.get("history") or []]
     timeline += linked.pop("timeline")
+    import jessica
+    chats = await jessica.for_lead(lead["email"], lead.get("visitor_ids") or [])
+    timeline += [{"kind": "chat", "at": c.get("updated_at") or c.get("received_at"), "type": "jessica", "detail": c.get("summary") or c.get("interest"),
+                  "url": c.get("page_url"), "site": "solix.com"} for c in chats]
     timeline.sort(key=lambda x: x["at"] or "", reverse=True)
     products = sorted(((p, v) for p, v in (lead.get("product_scores") or {}).items()), key=lambda x: -x[1])
     return {
@@ -184,6 +189,7 @@ async def get_lead(lead_id: str):
         "submissions": subs,
         "timeline": timeline[:300],
         **linked,
+        "jessica": chats,
     }
 
 
@@ -519,6 +525,11 @@ async def overview(request: Request, date_from: Optional[str] = None, date_to: O
                 row["views"] += 1
         page_rows: Dict[tuple, dict] = {}
         by_site: Dict[str, dict] = {k: {"site": k, "label": tracking_sites.SITE_LABELS[k], "page_views": 0, "visitors": set()} for k in tracking_sites.SITES}
+        by_type: Dict[tuple, dict] = {}
+        async for e in db.events.find(scoped({"at": {"$gte": start, "$lte": end}, "type": {"$in": ["page_view", "resource_view", "resource_download"]}, "content_type": {"$exists": True}}),
+                                      {"_id": 0, "type": 1, "content_type": 1, "stage": 1, **site_fields}).limit(200000):
+            row = by_type.setdefault((tracking_sites.site_of(e), e["content_type"]), {"site": tracking_sites.site_of(e), "type": e["content_type"], "stage": e.get("stage"), "views": 0, "downloads": 0})
+            row["downloads" if e["type"] == "resource_download" else "views"] += 1
         async for e in db.events.find(scoped({"at": {"$gte": start, "$lte": end}, "type": "page_view"}), {"_id": 0, "path": 1, "visitor_id": 1, **site_fields}).limit(200000):
             site = tracking_sites.site_of(e)
             row = page_rows.setdefault((site, e["path"]), {"path": e["path"], "site": site, "url": tracking_sites.page_url(e), "views": 0})
@@ -577,6 +588,8 @@ async def overview(request: Request, date_from: Optional[str] = None, date_to: O
             "top_content": sorted(content_rows.values(), key=lambda r: -(r["views"] + 3 * r["downloads"]))[:10],
             "top_pages": sorted(page_rows.values(), key=lambda r: -r["views"])[:10],
             # Browsing per site in the window: shows at a glance whether www.solix.com's tracking is arriving.
+            # What kind of content is read, per site (white papers, datasheets, answers ...), with its buying stage.
+            "by_content_type": sorted(by_type.values(), key=lambda r: -(r["views"] + 3 * r["downloads"]))[:30],
             "by_site": [{**r, "visitors": len(r["visitors"])} for r in by_site.values() if r["page_views"] or r["site"] != tracking_sites.SANDBOX],
             "product_interest": [{"slug": p, "line": scoring.PRODUCT_TO_LINE.get(p), "score": s} for p, s in sorted(interest.items(), key=lambda x: -x[1])[:15]],
             "influence": influence,
@@ -638,7 +651,19 @@ async def tracking_sites_health(request: Request):
             **({"forms_7d": forms} if k == tracking_sites.SOLIXCOM else {}),
             **({"hint": SITE_HINTS[k].format(api=api)} if status != "live" else {}),
         })
-    return {"sites": sites, "checked_at": now.isoformat()}
+    # Jessica (nextlevel.ai): is its webhook arriving.
+    j_last, j_week, j_leads = await asyncio.gather(
+        db.jessica_conversations.find_one({}, {"_id": 0, "updated_at": 1}, sort=[("updated_at", -1)]),
+        db.jessica_conversations.count_documents({"updated_at": {"$gte": week}}),
+        db.jessica_conversations.count_documents({"updated_at": {"$gte": week}, "submission_id": {"$exists": True}}))
+    jessica = {"configured": bool((os.environ.get("JESSICA_INTAKE_SECRET") or "").strip()), "last_at": (j_last or {}).get("updated_at"),
+               "conversations_7d": j_week, "leads_7d": j_leads}
+    if not jessica["last_at"]:
+        jessica["hint"] = ("Nothing received from Jessica yet. nextlevel.ai sends each conversation to "
+                           f"{api}/api/integrations/jessica/leads with the JESSICA_INTAKE_SECRET key "
+                           "(integrations/solixcom/cms-handover/jessica-webhook-spec.md)." if jessica["configured"] else
+                           "Set JESSICA_INTAKE_SECRET on the backend, then share it with nextlevel.ai for the webhook.")
+    return {"sites": sites, "jessica": jessica, "checked_at": now.isoformat()}
 
 
 # --- Saved views ----------------------------------------------------------------

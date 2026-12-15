@@ -79,7 +79,9 @@ SUBMISSION_WEIGHTS: Dict[str, float] = {
 HAND_RAISE = {"demo", "trial", "contact"}
 # Journey steps that carry no points of their own: a visit starting, a lead form coming into view, and the visitor
 # pressing send on one (the submission itself, once the site accepts it, is scored by SUBMISSION_WEIGHTS).
-EVENT_TYPES = set(EVENT_WEIGHTS) | {"session_start", "cta", "form_view", "form_submit"}
+# chat_open / chat_start / chat_close: the visitor opened, began or closed a conversation with the Jessica assistant
+# on www.solix.com (what they said, and any lead, comes from nextlevel.ai through jessica.py).
+EVENT_TYPES = set(EVENT_WEIGHTS) | {"session_start", "cta", "form_view", "form_submit", "chat_open", "chat_start", "chat_close"}
 
 DEFAULT_SETTINGS = {"mql_threshold": 45, "half_life_days": 30}
 

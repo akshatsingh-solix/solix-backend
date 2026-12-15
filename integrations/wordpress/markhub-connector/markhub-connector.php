@@ -34,6 +34,10 @@
  *   it off if GTM already loads the tag (loading both is harmless: the tag runs once). The tag still tracks nothing
  *   until the visitor accepts Analytics in the CookieYes banner. It is excluded from WP Rocket's "delay JavaScript"
  *   so it is ready when the visitor answers the banner; it is async and never blocks the page.
+ * - Content tagging (1.4): every page carries window.markhubPage = {type, template, categories, tags, terms}: its
+ *   WordPress post type and the names of its categories, tags and other taxonomy terms (no personal data). The tag
+ *   sends these with the page view, so MarkHub types and maps pages it has not mapped yet. Keep categories and tags
+ *   meaningful (product and industry names) and MarkHub tags new content correctly from the day it is published.
  */
 
 if (!defined('ABSPATH')) {
@@ -79,10 +83,72 @@ add_action('wp_head', function () {
     }
 }, 1);
 
+/** What this page is, for MarkHub's content tagging: post type, template, and its taxonomy terms' names. */
+function markhub_connector_page_context()
+{
+    $ctx = array();
+    if (is_singular()) {
+        $post = get_queried_object();
+        if ($post && isset($post->post_type)) {
+            $ctx['type'] = $post->post_type;
+            $tpl = get_page_template_slug($post);
+            if ($tpl) {
+                $ctx['template'] = basename($tpl, '.php');
+            }
+            $cats = array();
+            $tags = array();
+            $other = array();
+            foreach (get_object_taxonomies($post->post_type, 'names') as $tax) {
+                if (in_array($tax, array('post_format', 'language', 'post_translations'), true)) {
+                    continue;
+                }
+                $terms = get_the_terms($post, $tax);
+                if (!is_array($terms)) {
+                    continue;
+                }
+                foreach ($terms as $t) {
+                    if ($tax === 'category') {
+                        $cats[] = $t->name;
+                    } elseif ($tax === 'post_tag') {
+                        $tags[] = $t->name;
+                    } else {
+                        $other[] = $t->name;
+                    }
+                }
+            }
+            $ctx['categories'] = array_slice($cats, 0, 10);
+            $ctx['tags'] = array_slice($tags, 0, 15);
+            $ctx['terms'] = array_slice($other, 0, 15);
+        }
+    } elseif (is_search()) {
+        $ctx['type'] = 'search';
+    } elseif (is_category() || is_tag() || is_tax()) {
+        $term = get_queried_object();
+        $ctx['type'] = 'archive';
+        if ($term && isset($term->name)) {
+            $ctx['terms'] = array($term->name);
+        }
+    } elseif (is_front_page()) {
+        $ctx['type'] = 'home';
+    }
+    return apply_filters('markhub_connector_page_context', $ctx);
+}
+
+add_action('wp_head', function () {
+    if (is_admin()) {
+        return;
+    }
+    $ctx = markhub_connector_page_context();
+    if ($ctx) {
+        echo '<script data-no-optimize="1" data-cfasync="false">window.markhubPage=' . wp_json_encode($ctx) . ';</script>' . "\n";
+    }
+}, 0);
+
 // WP Rocket's "delay JavaScript" would hold the tag back until the first click, which can be the banner itself.
 add_filter('rocket_delay_js_exclusions', function ($list) {
     $list = is_array($list) ? $list : array();
     $list[] = '/api/markhub.js';
+    $list[] = 'markhubPage';
     return $list;
 });
 add_filter('rocket_exclude_defer_js', function ($list) {

@@ -138,7 +138,7 @@ async def wordpress_submission(payload: WordPressSubmission, request: Request, b
 
 async def _intake(payload: SubmissionCreate, request: Request, background: BackgroundTasks, *, source: str,
                   ip: Optional[str], extra: Optional[dict] = None, device: bool = False, site: Optional[str] = None,
-                  environment: Optional[str] = None):
+                  environment: Optional[str] = None, alert: Optional[bool] = None):
     doc = payload.model_dump(exclude={"visitor_id", "topics"})
     doc["id"] = str(uuid.uuid4())
     doc["created_at"] = now_iso()
@@ -151,7 +151,7 @@ async def _intake(payload: SubmissionCreate, request: Request, background: Backg
     await db.submissions.insert_one(dict(doc))
     # solix.com already alerts sales (Digiprise) and emails the download itself: MarkHub observes those leads without
     # sending a second alert or a second email. WP_INTAKE_ALERTS=1 turns MarkHub's sales alert on for them.
-    if source == "web" or os.environ.get("WP_INTAKE_ALERTS", "").strip() == "1":
+    if alert if alert is not None else (source == "web" or os.environ.get("WP_INTAKE_ALERTS", "").strip() == "1"):
         asyncio.create_task(notify_lead(doc))
     if source == "web":  # solix.com's own form delivers its assets
         asyncio.create_task(deliver_for_submission(doc, api_base(request)))
@@ -193,6 +193,8 @@ app.include_router(sol_admin_router)
 app.include_router(press_router)
 app.include_router(accounts_router)
 app.include_router(intent_router)
+import jessica  # noqa: E402 - Jessica (nextlevel.ai) leads and conversations from www.solix.com
+app.include_router(jessica.router)
 app.include_router(leads_admin_router)
 app.include_router(content_router)
 app.include_router(content_admin_router)
@@ -263,6 +265,11 @@ async def on_startup():
         # Raw events expire after 180 days to keep the free database tier small.
         db.events.create_index("at_dt", expireAfterSeconds=180 * 86400),
         db.tracking_sites.create_index("host", unique=True),  # one row per website host sending beacons
+        db.jessica_conversations.create_index("conversation_id", unique=True),
+        db.jessica_conversations.create_index("email"),
+        db.jessica_conversations.create_index("visitor_id"),
+        db.events.create_index("meta.jessica_user", sparse=True),  # links a Jessica lead to the browser it chatted from
+        db.events.create_index("meta.jessica_session", sparse=True),
         db.content.create_index("id", unique=True),
         db.site_pages.create_index("url", unique=True),
         db.site_pages.create_index([("site", 1), ("modified", -1)]),

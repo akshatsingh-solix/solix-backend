@@ -344,6 +344,7 @@ async def erase(email: str, by: str) -> dict:
         ("visitors", db.visitors.delete_many({"id": {"$in": visitor_ids}})),
         ("events", db.events.delete_many({"visitor_id": {"$in": visitor_ids}})),
         ("chat_messages", db.chat_messages.delete_many({"session_id": {"$in": chat_sessions}})),
+        ("jessica_conversations", db.jessica_conversations.delete_many({"$or": [{"email": email}, {"visitor_id": {"$in": visitor_ids}}]})),
         ("trial_accounts", db.accounts.delete_many({"email": email})),
         ("event_registrations", db.event_registrations.delete_many({"email": email})),
         ("deliveries", db.deliveries.delete_many({"email": email})),

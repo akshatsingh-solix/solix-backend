@@ -64,6 +64,8 @@ that's the site's existing behaviour.
 | B5 | *(after G4–G6)* Load the tag, one way only: Settings › MarkHub › tick **Load the MarkHub tracking tag** (plugin 1.4), or GTM: Custom HTML tag, trigger **All Pages**, no consent trigger (the tag checks CookieYes itself): `<script src="https://solix-backend-mf5w.onrender.com/api/markhub.js" async></script>`, Preview first, then publish as a named version. | §4 checks on the live site; MarkHub › Dashboard › **Tracking by site** shows www.solix.com as *Receiving* |
 | B6 | Private window: accept Analytics, read `/products/application-retirement-solution/` for a minute, submit the demo form with an internal address. | The lead (Internal › Only) shows the visit and Application Retirement |
 | B7 | Week 1: daily plugin log and MarkHub Inbox; weekly lead count MarkHub vs Digiprise (minus internal tests). | Counts match |
+| B8 | Theme: add the `onAnalyticsEvent` line to `js/ai-widget-init.js` (`integrations/solixcom/cms-handover/ai-widget-init.markhub.patch.js`), clear WP Rocket's cache. | Open Jessica with cookies accepted: the visitor's timeline shows *Started a conversation with Jessica* |
+| B9 | Set `JESSICA_INTAKE_SECRET` on MarkHub, share it with nextlevel.ai by password manager, send them `cms-handover/jessica-webhook-spec.md`. | Their `{}` test POST answers 422; Dashboard › Tracking by site › Jessica shows conversations |
 
 Off switches (each about a minute, no effect on visitors or Digiprise): untick Forward submissions or deactivate the
 plugin; pause the GTM tag or revert the GTM version; remove `WP_INTAKE_SECRET` on Render (the plugin queues copies

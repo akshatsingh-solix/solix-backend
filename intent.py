@@ -120,6 +120,31 @@ async def track(request: Request):
     return Response(status_code=204)
 
 
+# Events about a page or file: each is stamped with what that content is (type, buying stage, industry).
+CONTENT_EVENTS = {"page_view", "engaged", "deep_scroll", "resource_view", "resource_download", "cta_click", "pricing_intent", "form_view", "form_submit"}
+
+
+def site_map_stage_rank(stage: Optional[str]) -> int:
+    import site_map
+    return site_map.STAGE_ORDER.get(stage or "", -1)
+
+
+def _content(site: str, path: str, title: str = "", wp_type: str = "", terms: str = "") -> Optional[dict]:
+    """What the page or file is. solix.com (and its sandbox copies): the page map, else classified on the spot.
+    The prototype: its address rules (its own resources register their products on the page)."""
+    if not path.startswith("/"):
+        return None
+    try:
+        import site_map
+        if site == "prototype":
+            kind, stage = site_map.page_type(site_map.norm_path(path))
+            return {"type": kind, "stage": stage, "products": [], "industry": None}
+        return site_map.describe(site_map.norm_path(path), (title or "")[:200], (wp_type or "")[:40], (terms or "")[:300])
+    except Exception:  # noqa: BLE001 - describing content never stops tracking
+        logger.exception("content description failed for %s", path)
+        return None
+
+
 async def _note_site(ctx: dict, visitor: dict) -> None:
     """One small record per sending host: when it last sent, which tag version, so MarkHub can show that a site's
     tracking is live (or silent) without scanning events."""
@@ -158,6 +183,10 @@ async def ingest(vid: str, sid: str, events: list, ctx: dict, internal: Optional
         visitor["last_session"] = sid
         visitor["last_touch"] = _touch(ctx, None)
     docs = []
+    titles: dict = {}  # path -> page title from this batch's page view, so its other events are described alike
+    for ev in events:
+        if isinstance(ev, dict) and isinstance(ev.get("meta"), dict) and ev["meta"].get("title"):
+            titles.setdefault(_s(ev.get("path"), 300) or "", _s(ev["meta"]["title"], 200))
     for ev in events:
         if not isinstance(ev, dict):
             continue
@@ -169,6 +198,12 @@ async def ingest(vid: str, sid: str, events: list, ctx: dict, internal: Optional
         meta = {k: _s(v, 200) for k, v in list(meta.items())[:8] if isinstance(k, str)}
         server_topics = scoring.topics_for_path(path)
         client_topics = scoring.clean_topics(ev.get("topics"))
+        content = _content(site["site"], path, titles.get(path) or meta.get("title") or "", meta.get("wp") or "", meta.get("terms") or "") \
+            if etype in CONTENT_EVENTS else None
+        if content and not server_topics and site["site"] != "prototype":
+            # A solix.com page the reviewed map doesn't hold yet (new since the last rebuild, or an answer page):
+            # its products come from its address, title and WordPress categories/tags.
+            server_topics = content["products"]
         if etype in ("page_view", "engaged", "deep_scroll"):
             topics = server_topics or (client_topics if path.startswith("/resources/") else [])
         elif etype == "pricing_intent":
@@ -182,9 +217,14 @@ async def ingest(vid: str, sid: str, events: list, ctx: dict, internal: Optional
             points = scoring.EVENT_WEIGHTS.get(etype, 0)
             scoring.add_points(scores, topics, points)
             seen.append(key)
+        if content and etype in ("page_view", "resource_view", "resource_download"):
+            counts = visitor.setdefault("content_types", {})
+            counts[content["type"]] = counts.get(content["type"], 0) + 1
+            if site_map_stage_rank(content["stage"]) > site_map_stage_rank(visitor.get("furthest_stage")):
+                visitor["furthest_stage"] = content["stage"]
         if etype == "page_view":
             visitor["pages_count"] = (visitor.get("pages_count") or 0) + 1
-            ind = scoring.industry_for_path(path)
+            ind = scoring.industry_for_path(path) or (content or {}).get("industry")
             if ind:
                 visitor.setdefault("industries", {})[ind] = visitor["industries"].get(ind, 0) + 1
             if path.rstrip("/").endswith("/careers"):
@@ -192,6 +232,7 @@ async def ingest(vid: str, sid: str, events: list, ctx: dict, internal: Optional
         docs.append({
             "id": str(uuid.uuid4()), "visitor_id": vid, "session_id": sid, "type": etype, "path": path,
             "topics": topics, "points": points, "meta": meta, "at": now, "at_dt": datetime.now(timezone.utc), **site,
+            **({"content_type": content["type"], "stage": content["stage"], **({"industry": content["industry"]} if content.get("industry") else {})} if content else {}),
             **({"internal": True} if visitor.get("internal") or newly_internal else {}),
         })
     if docs:
@@ -227,8 +268,11 @@ async def rollup_lead(lead_id: str, settings: Optional[dict] = None) -> Optional
     pages = sessions = 0
     last_seen = lead.get("last_activity_at")
     touches = []
+    content_types: dict = {}
+    furthest = None
     for vid in lead.get("visitor_ids") or []:
-        v = await db.visitors.find_one({"id": vid}, {"_id": 0, "product_scores": 1, "scored_at": 1, "industries": 1, "pages_count": 1, "sessions": 1, "last_seen": 1, "first_touch": 1})
+        v = await db.visitors.find_one({"id": vid}, {"_id": 0, "product_scores": 1, "scored_at": 1, "industries": 1, "pages_count": 1, "sessions": 1, "last_seen": 1, "first_touch": 1,
+                                                    "content_types": 1, "furthest_stage": 1})
         if not v:
             continue
         for k, val in scoring.decay_scores(v.get("product_scores") or {}, v.get("scored_at"), hl).items():
@@ -241,6 +285,10 @@ async def rollup_lead(lead_id: str, settings: Optional[dict] = None) -> Optional
             last_seen = v["last_seen"]
         if v.get("first_touch"):
             touches.append(v["first_touch"])
+        for k, n in (v.get("content_types") or {}).items():
+            content_types[k] = content_types.get(k, 0) + n
+        if site_map_stage_rank(v.get("furthest_stage")) > site_map_stage_rank(furthest):
+            furthest = v["furthest_stage"]
     first_touch = lead.get("first_touch") or {}
     if touches and not any(first_touch.get(k) for k in ("referrer", "utm_source", "utm_medium", "chat", "outbound")):
         # The form only knew its own page; the visitor's real landing is better attribution.
@@ -252,7 +300,9 @@ async def rollup_lead(lead_id: str, settings: Optional[dict] = None) -> Optional
         "direct_scores": direct, "direct_scored_at": now_iso(), "product_scores": scores, "fit_score": fit,
         "fit_breakdown": fit_breakdown, **summary, "pages_viewed": pages, "sessions": sessions,
         "industry": lead.get("industry") or (max(industries, key=industries.get) if industries else None),
-        "industries": industries, "last_activity_at": last_seen, "channel": scoring.channel_for(first_touch), "first_touch": first_touch or None,
+        "industries": industries, "last_activity_at": last_seen,
+        # The content behind the score: how many of each kind they read, and the furthest buying stage it reached.
+        "content_types": content_types, "buying_stage": furthest, "channel": scoring.channel_for(first_touch), "first_touch": first_touch or None,
         "rescored_at": now_iso(),
     }
     merged = {**lead, **update}

@@ -15,6 +15,12 @@
  * pricing interest, site searches (?s=), resource views, PDF downloads (by file), lead-form views and the visitor
  * pressing send on a form, batched to /api/track. Every beacon carries the site's host and origin, so MarkHub keeps
  * www.solix.com journeys apart from the prototype's and links each step to the page on www.solix.com.
+ *
+ * Content tagging: each page view carries the page's WordPress post type and categories/tags (window.markhubPage,
+ * printed by the MarkHub plugin; else read from the <body> classes), so MarkHub types and maps pages it has not
+ * mapped yet. Jessica (the nextlevel.ai assistant): when a conversation starts, the tag records Jessica's user and
+ * session id (chat_start), which is how a lead nextlevel.ai later sends to MarkHub joins this visitor's journey.
+ * The theme can also pass the widget's own events: callbacks.onAnalyticsEvent -> window.markhub.jessicaEvent.
  * Adds a hidden "markhub_visitor_id" field to every form, so the WordPress plugin can link the submission to the
  * visitor's browsing. ?solix_internal=1 marks this browser as Solix staff (kept out of every metric).
  *
@@ -31,7 +37,7 @@
   "use strict";
   if (window.markhub && window.markhub.loaded) return;
 
-  var TAG_VERSION = "2.0.1";
+  var TAG_VERSION = "2.1.0";
   var cfg = window.markhubConfig || {};
   var script = document.currentScript || document.querySelector('script[src*="/api/markhub.js"]');
   var API = (cfg.api || (script && script.src ? script.src.replace(/\/api\/markhub\.js.*$/, "") : "")).replace(/\/$/, "");
@@ -311,6 +317,68 @@
     }, { passive: true });
   }
 
+  // --- content tagging ----------------------------------------------------------------------------------------------
+  // What WordPress knows about this page: post type and categories/tags. From the MarkHub plugin (window.markhubPage)
+  // when it is installed, else from the classes WordPress puts on <body> (single-<post type>, page-id-<n>).
+  function pageContext() {
+    var out = {}, mp = window.markhubPage;
+    if (mp && typeof mp === "object") {
+      if (mp.type) out.wp = String(mp.type).slice(0, 40);
+      var terms = [].concat(mp.categories || [], mp.tags || [], mp.terms || []).filter(Boolean).join(", ");
+      if (terms) out.terms = terms.slice(0, 190);
+      return out;
+    }
+    var cls = (document.body && document.body.className) || "";
+    var m = cls.match(/(?:^|\s)single-(?!format-)([a-z0-9_-]+)/);
+    if (m) out.wp = m[1].slice(0, 40);
+    else if (/(?:^|\s)page-id-\d+/.test(cls)) out.wp = "page";
+    return out;
+  }
+
+  // --- Jessica, the AI assistant (nextlevel.ai AI Agents widget) -----------------------------------------------------
+  var jessicaSeen = "", jessicaTimer = null;
+  function jessicaIds() {
+    var w = window.AiAgentsWebWidget, ids = {};
+    if (!w) return ids;
+    try { var u = typeof w.getUserId === "function" ? w.getUserId() : null; if (u) ids.jessica_user = String(u).slice(0, 120); } catch (e) { /* ignore */ }
+    try {
+      var si = typeof w.getActiveSession === "function" ? w.getActiveSession() : null;
+      if (si && typeof si === "object") {
+        var sid = si.session_id || si.sessionId || si.room_name || si.roomName || si.room || si.id;
+        if (sid) ids.jessica_session = String(sid).slice(0, 120);
+        if (si.agent_id || si.agentId) ids.agent = String(si.agent_id || si.agentId).slice(0, 80);
+      } else if (typeof si === "string") ids.jessica_session = si.slice(0, 120);
+    } catch (e) { /* ignore */ }
+    return ids;
+  }
+  function jessicaStarted() {
+    var ids = jessicaIds(), key = (ids.jessica_session || "") + "|" + (ids.jessica_user || "");
+    if (key === "|" || key === jessicaSeen) return;
+    jessicaSeen = key;
+    track("chat_start", ids);
+    flush(true);
+  }
+  // Works with no change to the widget: checks every few seconds whether a conversation is running.
+  function watchJessica() {
+    if (jessicaTimer) return;
+    jessicaTimer = setInterval(function () {
+      if (!started) return;
+      var w = window.AiAgentsWebWidget;
+      try { if (w && typeof w.isRoomActive === "function" && w.isRoomActive()) jessicaStarted(); } catch (e) { /* ignore */ }
+    }, 4000);
+  }
+  // The widget's own events, passed on by the theme (callbacks.onAnalyticsEvent): opened, started, closed. The widget
+  // calls back with one object, { event: "ai_widget_...", event_name: "DYNAMIC_WIDGET_STARTED", ... }; a bare name
+  // works too.
+  function jessicaEvent(ev) {
+    if (!started) return;
+    var name = ev && typeof ev === "object" ? (ev.event_name || ev.event || "") : ev;
+    name = String(name || "").toUpperCase();
+    if (/OPENED|CHAT_BUTTON_PRESSED/.test(name)) track("chat_open", { widget: /STATIC/.test(name) ? "static" : "dynamic" });
+    else if (/STARTED|RECONNECTED/.test(name)) setTimeout(jessicaStarted, 1500);
+    else if (/DYNAMIC_WIDGET_CLOSED/.test(name)) { jessicaStarted(); track("chat_close"); }
+  }
+
   var wired = false;
   var lastSent = { form: null, at: 0 };
   var lastSearch = { q: null, at: 0 };
@@ -346,7 +414,11 @@
     session = sessionId();
     if (session.fresh) track("session_start");
     var here = sitePath(location.pathname), title = (document.title || "").slice(0, 150);
-    track(/^\/resources\//.test(here) ? "resource_view" : "page_view", { title: title });
+    var view = { title: title }, pc = pageContext();
+    if (pc.wp) view.wp = pc.wp;
+    if (pc.terms) view.terms = pc.terms;
+    track(/^\/resources\//.test(here) ? "resource_view" : "page_view", view);
+    watchJessica();
     // WordPress site search lands on /?s=<query>: the words a visitor searched are a journey step of their own.
     var q = new URLSearchParams(location.search).get("s");
     if (q && q.trim()) { lastSearch = { q: q.trim().slice(0, 120), at: Date.now() }; track("search", { q: lastSearch.q }); }
@@ -457,6 +529,7 @@
 
   window.markhub = {
     loaded: true,
+    version: TAG_VERSION,
     openConsent: function () {
       if (cmp === "cookieyes" && typeof window.revisitCkyConsent === "function") window.revisitCkyConsent();
       else showBanner();
@@ -464,6 +537,7 @@
     consent: consent,
     visitorId: visitorId,
     track: track,
+    jessicaEvent: jessicaEvent,
   };
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
