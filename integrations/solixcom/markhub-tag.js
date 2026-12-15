@@ -31,7 +31,7 @@
   "use strict";
   if (window.markhub && window.markhub.loaded) return;
 
-  var TAG_VERSION = "2.0.0";
+  var TAG_VERSION = "2.0.1";
   var cfg = window.markhubConfig || {};
   var script = document.currentScript || document.querySelector('script[src*="/api/markhub.js"]');
   var API = (cfg.api || (script && script.src ? script.src.replace(/\/api\/markhub\.js.*$/, "") : "")).replace(/\/$/, "");
@@ -313,6 +313,18 @@
 
   var wired = false;
   var lastSent = { form: null, at: 0 };
+  var lastSearch = { q: null, at: 0 };
+
+  // The header search box (form.searchform, field "s"). On www.solix.com its button hands the words to the Jessica
+  // assistant instead of opening a results page, so the search is recorded here, when it is asked.
+  function searched(f) {
+    var input = f && f.querySelector ? f.querySelector('input[name="s"]') : null;
+    var q = input && input.value ? input.value.trim().slice(0, 120) : "";
+    var now = Date.now();
+    if (!q || (lastSearch.q === q && now - lastSearch.at < 3000)) return;
+    lastSearch = { q: q, at: now };
+    track("search", { q: q });
+  }
 
   // The visitor pressed send on a lead form: a journey step (no points; the WordPress plugin's copy of the accepted
   // submission is what scores). Sent at once, since a full-page form leaves the page.
@@ -337,7 +349,7 @@
     track(/^\/resources\//.test(here) ? "resource_view" : "page_view", { title: title });
     // WordPress site search lands on /?s=<query>: the words a visitor searched are a journey step of their own.
     var q = new URLSearchParams(location.search).get("s");
-    if (q && q.trim()) track("search", { q: q.trim().slice(0, 120) });
+    if (q && q.trim()) { lastSearch = { q: q.trim().slice(0, 120), at: Date.now() }; track("search", { q: lastSearch.q }); }
     if (PRICING_RX.test(here)) track("pricing_intent", { title: title });
     stampForms();
     if (wired) return; // consent withdrawn and given again: the listeners below are already in place
@@ -346,14 +358,16 @@
     watchReading();
     document.addEventListener("submit", function (e) {
       if (!started) return;
+      if (e.target && e.target.querySelector && e.target.querySelector('input[name="s"]')) { searched(e.target); return; }
       stampForms();
       formSent(e.target);
     }, true);
     // Most solix.com forms are sent by jQuery from a button click, without a submit event.
     document.addEventListener("click", function (e) {
-      var b = e.target && e.target.closest ? e.target.closest('button, input[type="submit"], input[type="button"], a[role="button"]') : null;
+      var b = e.target && e.target.closest ? e.target.closest('button, input[type="submit"], input[type="button"], a[role="button"], .search-btn-pop') : null;
       var f = b && b.closest ? b.closest("form") : null;
       if (!f || !started) return;
+      if (f.querySelector('input[name="s"]')) { searched(f); return; }
       var t = (b.getAttribute("type") || "").toLowerCase();
       if (t === "submit" || /submit|send|download|request|register|subscribe|get started|sign up/i.test((b.value || b.textContent || "").trim())) formSent(f);
     }, true);
