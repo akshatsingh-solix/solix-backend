@@ -9,15 +9,15 @@ Nothing on the live site changes until every gate for that step is green.
 
 | # | Gate | Owner | Needed before |
 |---|---|---|---|
-| G1 | Merge pull request #54 (MarkHub server: sandbox handling, consent hardening). Merging deploys it to Render. | MarkHub owner | Sandbox test |
-| G2 | Intake key (`WP_INTAKE_SECRET`) shared with the website manager through the password manager, never by email | MarkHub owner | Sandbox test |
+| G1 | ~~Merge pull requests #54 and #55~~ Done 14 Dec 2026: sandbox handling, consent hardening and 13-month retention are live on Render. | MarkHub owner | Done |
+| G2 | Intake key shared with the website manager through the password manager, never by email. It is already set on Render: dashboard.render.com › solix-backend-mf5w › Environment › `WP_INTAKE_SECRET` (eye icon to reveal). | MarkHub owner | Sandbox test |
 | G3 | Solix email domains and office/VPN IP ranges added in MarkHub › Settings › Internal traffic (admin login) | MarkHub owner | Sandbox test |
 | G4 | Hosting upgraded: a paid Render instance (no sleep, more CPU) and a paid MongoDB Atlas tier, or the move to Solix's AWS. The free database (512 MB) fills within weeks of live tracking, and then form copies fail too. | MarkHub owner / DevOps | Publishing the tracking tag |
 | G5 | Privacy policy names MarkHub (text in §5.3) | Legal | Publishing the tracking tag |
 | G6 | CookieYes Analytics category text and storage declarations updated (§5.1, §5.2) | Marketing ops | Publishing the tracking tag |
 | G7 | Pre-consent trackers fixed on the site (§5.5) | Website manager / marketing ops | Site-wide compliance (independent of MarkHub, but needed for "compliant at all points") |
 
-The form plugin (production, steps B1–B4) can go live after G1–G3: it sends a copy of what the visitor submitted,
+The form plugin (production, steps B1–B4) can go live after G2–G3: it sends a copy of what the visitor submitted,
 uses no cookies and is light on the server. The tracking tag (B5–B7) waits for G4–G6.
 
 ## 2. Phase A: sandbox (http://100.59.114.135/solix.com/)
@@ -27,19 +27,23 @@ tag send is stored as test traffic: visible only under MarkHub's header switch *
 alerted on, or sent to the Radar or outbound.
 
 1. Back up the sandbox. Upload `markhub-connector-1.3.0.zip` (Plugins › Add New › Upload), activate it.
-2. Add to `wp-config.php`:
-   `define('MARKHUB_API_URL', 'https://solix-backend-mf5w.onrender.com');`
-   `define('MARKHUB_INTAKE_KEY', '<from the password manager>');`
+2. Settings › MarkHub: **MarkHub API address** `https://solix-backend-mf5w.onrender.com` (with `-mf5w`; the address
+   without it is not MarkHub), **Intake key** from the password manager, **Save**. Or, instead, in `wp-config.php` (the
+   WordPress root folder, next to `wp-admin`; reached by SFTP or the hosting file manager), above "That's all, stop
+   editing!": `define('MARKHUB_API_URL', 'https://solix-backend-mf5w.onrender.com');` and
+   `define('MARKHUB_INTAKE_KEY', '<from the password manager>');`. `wp-config.php` wins and greys out the fields.
 3. Settings › MarkHub › **Test connection** → "Connected". If not: the sandbox needs outbound HTTPS to
    `solix-backend-mf5w.onrender.com`; the first try can take a minute.
 4. Check `templates/ajax-contact-us.php`, `ajax-form-process.php` and `ajax-form-process-ecs-finance.php` in the child
    theme each load `wp-load.php`. If one doesn't, add after its successful save:
    `do_action('markhub_capture', '<form name>', $_POST['<wrapper key>']);` (names and keys: plugin readme).
-5. Tick **Forward submissions**. Submit each of the 9 forms once with a test address.
+5. Tick **Forward submissions** and Save. Submit each of the 9 forms once with a test address.
    - Expected: the page behaves as before; the plugin log shows `sent`, or `queued (deferred)` then `sent (queued)`
      about a minute later (Apache with mod_php); MarkHub › Inbox with Internal › Only shows each one, reason
      "Sandbox or test site", with a product line.
    - A form the site rejects (bad email, failed captcha) must **not** appear in the log.
+   - If copies stay `queued` for more than a few minutes, wp-cron isn't running on the sandbox: the settings page's
+     **Send N queued now** button sends them, and a server cron calling `wp-cron.php` every 5 minutes fixes it.
 6. Tracking: in GTM, add the Custom HTML tag (B5) in a workspace and use **Preview** pointed at the sandbox URL. Don't
    publish. If CookieYes doesn't load on the sandbox (it's licensed per domain), the tag shows its own small consent
    banner after 10 seconds, on test addresses only. Accept, browse a product page, submit a demo form; the MarkHub
@@ -53,7 +57,7 @@ that's the site's existing behaviour.
 
 | Step | What | Check |
 |---|---|---|
-| B1 | Full WordPress backup. Install the same ZIP, forwarding **off**, same two `wp-config.php` lines. | Settings › MarkHub: Environment **production**, Test connection "Connected" |
+| B1 | Full WordPress backup. Install the same ZIP, forwarding **off**, same address and key (settings page or `wp-config.php`). | Settings › MarkHub: Environment **production**, Test connection "Connected" |
 | B2 | Same handler check as A4 on the live theme. | |
 | B3 | Open `https://www.solix.com/?solix_internal=1` once in each browser used for testing. | |
 | B4 | Tick Forward submissions. Submit each form once with an internal address. | Digiprise and the usual emails got each one exactly once; log says `sent`; MarkHub shows them as internal (Internal › Only) |
