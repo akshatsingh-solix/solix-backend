@@ -14,6 +14,21 @@ if not os.environ.get('REACT_APP_BACKEND_URL') and not os.path.exists(_ENV_FILE)
 BASE_URL = os.environ.get('REACT_APP_BACKEND_URL') or open(_ENV_FILE).read().split('REACT_APP_BACKEND_URL=')[1].split('\n')[0].strip()
 BASE_URL = BASE_URL.rstrip('/')
 API = f"{BASE_URL}/api"
+ADMIN_EMAIL = os.environ.get("E2E_ADMIN_EMAIL", "admin@solix.com")
+ADMIN_PASSWORD = os.environ.get("E2E_ADMIN_PASSWORD", "SolixAdmin!2026")
+
+
+@pytest.fixture(scope="module")
+def auth_headers():
+    r = requests.post(f"{API}/auth/login", json={"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}, timeout=15)
+    assert r.status_code == 200, r.text
+    return {"Authorization": f"Bearer {r.json()['access_token']}"}
+
+
+def _require_ai():
+    """Sol only streams when the server has an AI provider key; without one it answers 503 by design."""
+    if not requests.get(f"{API}/chat/status", timeout=15).json().get("ai"):
+        pytest.skip("this API has no AI provider key (GET /api/chat/status says ai: false)")
 
 
 # ---------- Health ----------
@@ -26,7 +41,7 @@ def test_root_health():
 
 
 # ---------- Submissions ----------
-def test_submission_create_and_list_demo():
+def test_submission_create_and_list_demo(auth_headers):
     email = f"TEST_demo_{uuid.uuid4().hex[:8]}@example.com"
     payload = {"type": "demo", "email": email, "name": "TEST Demo",
                "company": "Acme", "interest": "enterprise-archiving",
@@ -38,8 +53,9 @@ def test_submission_create_and_list_demo():
     assert data["type"] == "demo"
     assert "id" in data and "created_at" in data
 
-    # list demo -- newest first
-    r2 = requests.get(f"{API}/submissions", params={"type": "demo"}, timeout=15)
+    # The list holds people's details: anonymous reads are refused, the inbox reader sees it newest first.
+    assert requests.get(f"{API}/submissions", params={"type": "demo"}, timeout=15).status_code == 401
+    r2 = requests.get(f"{API}/submissions", params={"type": "demo"}, headers=auth_headers, timeout=15)
     assert r2.status_code == 200
     items = r2.json()
     assert isinstance(items, list) and len(items) >= 1
@@ -95,6 +111,7 @@ def test_chat_short_session_id_422():
 
 
 def test_chat_stream_and_history_and_multiturn_and_delete():
+    _require_ai()
     session_id = f"test-{uuid.uuid4().hex[:10]}"
     # message 1
     with requests.post(f"{API}/chat/stream",
