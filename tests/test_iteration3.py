@@ -33,34 +33,44 @@ def seed_submission(auth_headers):
 
 
 # ---------- Team management ----------
-def test_get_team_current(auth_headers):
+# The team is the live rep list, so these tests bring their own two members and put the original list back.
+KNOWN = [{"name": "Priya Test", "email": "priya@solix.com"}, {"name": "Marcus Test", "email": "marcus@solix.com"}]
+
+
+def _team(auth_headers):
     r = requests.get(f"{API}/admin/team", headers=auth_headers, timeout=15)
     assert r.status_code == 200
-    j = r.json()
-    assert "members" in j and isinstance(j["members"], list)
-    emails = [m["email"].lower() for m in j["members"]]
-    assert "priya@solix.com" in emails
-    assert "marcus@solix.com" in emails
+    return r.json()["members"]
+
+
+def test_get_team_current(auth_headers):
+    # Read-only: the dedupe test below is the one that writes (tests run in parallel).
+    members = _team(auth_headers)
+    assert isinstance(members, list)
+    emails = [m["email"] for m in members]
+    assert all("@" in e and e == e.lower() for e in emails)
+    assert len(emails) == len(set(emails))
+    assert all(m.get("name") for m in members)
 
 
 def test_put_team_dedupe_and_restore(auth_headers):
-    # Get current
-    original = requests.get(f"{API}/admin/team", headers=auth_headers, timeout=15).json()["members"]
-    # Add a temp third + dupes
-    payload = {"members": original + [
+    original = _team(auth_headers)
+    payload = {"members": original + KNOWN + [
         {"name": "Temp Tester", "email": "TempTester@Solix.com"},
         {"name": "Dupe", "email": "temptester@solix.com"},  # dedupe by lowercase
     ]}
-    r = requests.put(f"{API}/admin/team", headers=auth_headers, json=payload, timeout=15)
-    assert r.status_code == 200
-    emails = [m["email"] for m in r.json()["members"]]
-    assert emails.count("temptester@solix.com") == 1
-    # Restore
-    r2 = requests.put(f"{API}/admin/team", headers=auth_headers, json={"members": original}, timeout=15)
+    try:
+        r = requests.put(f"{API}/admin/team", headers=auth_headers, json=payload, timeout=15)
+        assert r.status_code == 200
+        emails = [m["email"] for m in r.json()["members"]]
+        assert emails.count("temptester@solix.com") == 1
+        assert "priya@solix.com" in emails and "marcus@solix.com" in emails
+    finally:
+        r2 = requests.put(f"{API}/admin/team", headers=auth_headers, json={"members": original}, timeout=15)
     assert r2.status_code == 200
-    final_emails = [m["email"].lower() for m in r2.json()["members"]]
-    assert "priya@solix.com" in final_emails and "marcus@solix.com" in final_emails
-    assert "temptester@solix.com" not in final_emails
+    final = [m["email"].lower() for m in r2.json()["members"]]
+    assert final == [m["email"].lower() for m in original]  # restored exactly
+    assert "temptester@solix.com" not in final
 
 
 def test_put_team_invalid_email(auth_headers):
@@ -205,7 +215,11 @@ def test_press_pdf_invalid_id_pattern():
 
 # ---------- Media kit SVG ----------
 def test_brand_logo_svg():
-    r = requests.get(f"{BASE_URL}/brand/solix-logo-dark.svg", timeout=15)
+    # The media kit is a website file (Website repo, public/brand/), served by the site, not this API.
+    site = os.environ.get("E2E_SITE_URL", "").rstrip("/")
+    if not site:
+        pytest.skip("media kit lives on the website: set E2E_SITE_URL (e.g. https://akshatsingh-solix.github.io/Website)")
+    r = requests.get(f"{site}/brand/solix-logo-dark.svg", timeout=15)
     assert r.status_code == 200
     assert "svg" in r.text[:200].lower()
 

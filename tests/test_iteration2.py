@@ -220,6 +220,9 @@ def _consume_sse(resp, timeout=90):
 
 
 def test_chat_booking_flow(auth_headers):
+    # Sol only streams when the server has an AI provider key; without one it answers 503 by design.
+    if not requests.get(f"{API}/chat/status", timeout=15).json().get("ai"):
+        pytest.skip("this API has no AI provider key (GET /api/chat/status says ai: false)")
     session_id = f"book-{uuid.uuid4().hex[:10]}"
     turns = [
         "I want to book a demo of Enterprise Archiving",
