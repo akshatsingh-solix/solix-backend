@@ -77,14 +77,17 @@ INDUSTRY_TERMS: Dict[str, List[str]] = {
 }
 # What kind of page it is, from its address, first match wins. Stage: how close to buying a visit to it suggests.
 TYPE_RULES = [
-    (r"^/products/[^/]+/answers?/", "answer", "awareness"),
-    (r"^/(products/request-demo|company/contact-sales|company/contact-us)(/|$)", "contact", "decision"),
+    (r"^/products/([^/]+/)?answers?/|^/[a-z0-9-]+-answers(/|$)", "answer", "awareness"),
+    (r"^/(products/request-demo|company/contact-sales|company/contact-us|resources/lg/request-a-demo)(/|$)", "contact", "decision"),
     (r"free-trial|/trial(/|$)|get-started", "trial", "decision"),
     (r"^/resources/(lg/)?datasheets?/", "datasheet", "decision"),
     (r"^/resources/(lg/)?case-stud", "case-study", "consideration"),
     (r"^/resources/(lg/)?white-papers?/", "white-paper", "consideration"),
     (r"^/resources/(lg/)?(e-?books?)/", "ebook", "consideration"),
     (r"^/resources/(lg/)?(on-demand-)?webinars?/", "webinar", "consideration"),
+    (r"^/resources/(lg/)?upcoming-webinars?/", "upcoming-webinar", "consideration"),
+    (r"^/resources/(lg/)?documentation/", "documentation", "decision"),
+    (r"^/resources/(lg/)?infographics?/", "infographic", "awareness"),
     (r"^/resources/(lg/)?(analyst|reports?)", "analyst-report", "consideration"),
     (r"^/resources/(lg/)?videos?/", "video", "consideration"),
     (r"^/resources/(lg/)?podcasts?/", "podcast", "awareness"),
@@ -93,6 +96,8 @@ TYPE_RULES = [
     (r"^/solutions/", "solution", "consideration"),
     (r"^/industries/", "industry", "consideration"),
     (r"^/kb/", "kb-article", "awareness"),
+    (r"^/articles?/", "article", "awareness"),
+    (r"^/(services|training)(/|$)", "services", "consideration"),
     (r"^/glossary/", "glossary", "awareness"),
     (r"^/leadership-lessons/", "leadership-lesson", "awareness"),
     (r"press-releases?|/news(room)?/|in-the-news", "press", "awareness"),
@@ -102,6 +107,13 @@ TYPE_RULES = [
     (r"privacy|terms|cookie|legal|gdpr-notice", "legal", "none"),
 ]
 WEIGHT_TITLE, WEIGHT_PATH, WEIGHT_TEXT = 3, 3, 1
+# Every content type, with the buying stage it suggests (what MarkHub shows and the dashboard groups by).
+CONTENT_TYPES = {kind: stage for _, kind, stage in TYPE_RULES} | {"page": "awareness"}
+STAGE_ORDER = {"none": 0, "awareness": 1, "consideration": 2, "decision": 3}
+# The WordPress post type behind a page (sent by the MarkHub plugin as window.markhubPage), when the address alone
+# says only "page" or "product".
+WP_TYPES = {"answer": "answer", "kb": "kb-article", "glossary": "glossary", "leadership-lessons": "leadership-lesson",
+            "post": "press", "attachment": "resource"}
 
 
 def norm_path(url_or_path: str) -> str:
@@ -204,6 +216,26 @@ def lookup(url_or_path: str) -> Optional[dict]:
 
 def reload() -> None:
     _loaded.cache_clear()
+    describe.cache_clear()
+
+
+@lru_cache(maxsize=4096)
+def describe(path: str, title: str = "", wp_type: str = "", terms: str = "") -> dict:
+    """What a solix.com page or file is: type, buying stage, products, industry. The reviewed map first; a page not in
+    it yet (published since the last rebuild, or one of the ~27,000 answer pages) is classified on the spot from its
+    address, title, WordPress post type and categories/tags, the same way the map itself is built."""
+    entry = lookup(path)
+    if entry:
+        kind = entry.get("type") or page_type(norm_path(path))[0]
+        return {"type": kind, "stage": entry.get("stage") or CONTENT_TYPES.get(kind, "awareness"),
+                "products": [p for p in entry.get("products") or [] if p in scoring.PRODUCTS],
+                "industry": entry.get("industry"), "mapped": True}
+    found = classify(path, title, terms)
+    kind = found["type"]
+    if kind in ("page", "product") and WP_TYPES.get((wp_type or "").lower()):
+        kind = WP_TYPES[wp_type.lower()]
+    return {"type": kind, "stage": CONTENT_TYPES.get(kind, found["stage"]),
+            "products": [p for p in found["products"] if p in scoring.PRODUCTS], "industry": found["industry"], "mapped": False}
 
 
 # --- build ---------------------------------------------------------------------------------------------------------

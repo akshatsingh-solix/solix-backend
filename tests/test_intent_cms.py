@@ -160,7 +160,9 @@ def test_overview_report(client):
     assert len(d["trend"]) == 7 and d["trend"][-1]["leads"] == 2
     arch = next(r for r in d["by_line"] if r["key"] == "archiving")
     assert arch["leads"] == 1 and arch["mqls"] == 1
-    assert d["top_content"][0] == {"path": "/resources/cloud-archive", "title": "Cloud archive", "views": 1, "downloads": 1}
+    top = d["top_content"][0]
+    assert {k: top[k] for k in ("path", "title", "views", "downloads")} == {"path": "/resources/cloud-archive", "title": "Cloud archive", "views": 1, "downloads": 1}
+    assert top["site"] == "prototype" and top["url"].endswith("/resources/cloud-archive")  # an older beacon without a site: the prototype's
     assert d["funnel"][0] == {"stage": "visitors", "count": 1}
 
 

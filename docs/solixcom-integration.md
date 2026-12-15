@@ -91,8 +91,41 @@ interprets behaviour, and maps each lead to a product line by intent.
 - **Verified** in a browser against the live CookieYes banner: nothing before consent; events after acceptance;
   identifier removed after withdrawal.
 
+### 4.2a One journey store, two websites (December 2026)
+- Every beacon carries the page's host (`context.site`) and origin (`context.origin`). MarkHub stamps each event
+  with `site` (`solix.com`, `prototype` or `sandbox`), `host` and `origin` (`tracking_sites.py`); a browser can't
+  claim an origin on another host. Prototype events recorded before this have no site and stay the prototype's.
+- The tag (2.0.0) now records the same journey the prototype does: page and resource views, engaged reading (with
+  seconds), deep scroll, CTA clicks by kind (demo / trial / contact), pricing interest, WordPress site searches
+  (`?s=`), PDF downloads, lead-form views and **form sends** (`form_submit`, a journey step with no points; the
+  plugin's accepted copy is what scores). Each beacon also carries the tag version.
+- In MarkHub, a lead's journey shows each step's site and links to the page on that site; Dashboard › Top content
+  and **Tracking by site** split by site. `GET /api/admin/tracking/sites` says, per site, when the last beacon came,
+  events (24 h / 7 d), visitors, leads with a journey, solix.com form copies, and what to do if nothing has arrived.
+
+### 4.2b Content tagging and Jessica (December 2026, tag 2.1.0, plugin 1.4.0)
+- **Content tagging.** Each solix.com page view, resource view, download and click is stamped with a content type
+  (answer, product, white paper, datasheet, webinar, documentation, article, services, ...), its buying stage, its
+  products and its industry (`site_map.describe`): the reviewed map first, then on-the-spot classification for pages
+  not in it (new pages, the ~27,000 answer pages in `answer-sitemap*.xml`). The plugin prints `window.markhubPage`
+  (post type, template, categories, tags, other terms) and the tag sends it with each view, so a page the address
+  can't place is typed by its post type and credited to the products its categories and tags name. Leads carry
+  `content_types` (counts) and `buying_stage` (furthest stage read); Dashboard › Tracking by site lists content read
+  by type. Guide for editors: `integrations/solixcom/cms-handover/content-tagging-guide.md`.
+- **Jessica journey.** The tag records `chat_open`, `chat_start` (with the widget's user and session id) and
+  `chat_close`: by polling `isRoomActive()` with no theme change, and precisely once the theme passes the widget's
+  `callbacks.onAnalyticsEvent` to `window.markhub.jessicaEvent` (one line, `cms-handover/ai-widget-init.markhub.patch.js`).
+- **Jessica leads** (`jessica.py`). What visitors type stays on nextlevel.ai's servers, so nextlevel.ai posts each
+  conversation to `POST /api/integrations/jessica/leads` (`X-MarkHub-Key: <JESSICA_INTAKE_SECRET>`). With an email it
+  becomes a `chat` submission (source solix.com, form `jessica`), scored and mapped like a form, one per conversation;
+  without one it adds a `chat_topic` step to the visitor's journey. The visitor is found from the widget ids the tag
+  recorded. Conversations are kept in `jessica_conversations` (erased on a GDPR erasure) and shown in the lead's
+  timeline. Contract for nextlevel.ai: `cms-handover/jessica-webhook-spec.md`. **Depends on nextlevel.ai** offering a
+  webhook, an agent HTTP action or an export.
+- **Hand-over pack** for the web team and nextlevel.ai: `integrations/solixcom/cms-handover/`.
+
 ### 4.3 Page and asset map (`site_map.py`, `integrations/solixcom/site-map.{json,csv}`)
-- **3,226 URLs.** Each has a type, a buying stage (awareness / consideration / decision), up to three products, its
+- **3,233 URLs** (rebuilt December 2026). Each has a type, a buying stage (awareness / consideration / decision), up to three products, its
   product lines, an industry, whether it's gated, and its PDF.
 - **Resources:** the open page, its gated form page and its PDF resolve to one entry.
 - **Coverage:** 91% of URLs map to a product. All product, solution, ebook, event and answer pages do.
@@ -119,6 +152,8 @@ interprets behaviour, and maps each lead to a product line by intent.
 |---|---|---|
 | `WP_INTAKE_SECRET` | long random value | Shared with the WordPress plugin only. |
 | `WP_INTAKE_ALERTS` | unset | Set to `1` only if MarkHub, not Digiprise, should alert sales. |
+| `JESSICA_INTAKE_SECRET` | long random value | Shared with nextlevel.ai only (Jessica webhook). Unset: the webhook answers 503. |
+| `JESSICA_INTAKE_ALERTS` | unset | Set to `1` for MarkHub to alert sales on Jessica leads. |
 | `CORS_ORIGINS` | `https://www.solix.com,https://solix.com,<MarkHub admin origin>` | |
 | `SOL_WORDPRESS_SITES` | `https://www.solix.com` | |
 | `OPS_LOOP` | `1` on exactly one container | |
@@ -142,17 +177,19 @@ Owners: **W** = web/WordPress team, **M** = marketing ops (GTM, CookieYes), **L*
 
 | # | Owner | Change | Required? |
 |---|---|---|---|
-| W1 | W | Install **MarkHub Connector 1.3**. Configure it in `wp-config.php`: `define('MARKHUB_API_URL', 'https://<markhub-api-host>'); define('MARKHUB_INTAKE_KEY', '<WP_INTAKE_SECRET>');`. Enable forwarding only after testing (§7). | Yes |
+| W1 | W | Install **MarkHub Connector 1.4**. Configure it in `wp-config.php`: `define('MARKHUB_API_URL', 'https://<markhub-api-host>'); define('MARKHUB_INTAKE_KEY', '<WP_INTAKE_SECRET>');`. Enable forwarding only after testing (§7). | Yes |
 | W2 | W | Check that every `wp-content/themes/vantage-child/templates/ajax-*.php` handler loads WordPress (`require ... wp-load.php`). If one doesn't, add one line after its successful save, e.g. `do_action('markhub_capture', 'contact-sales', $_POST['contact_us']);`. The form ids are in §3. | Yes |
 | W3 | W | If the server limits outbound traffic, allow HTTPS to the MarkHub API host. If a WAF (Wordfence, AWS WAF) protects `/wp-json/`, allow MarkHub's fixed egress IP (§6) to read it. | If applicable |
-| M1 | M | GTM: add a **Custom HTML** tag on **All Pages**: `<script src="https://<markhub-api-host>/api/markhub.js" async></script>`. Check it in Preview mode first. No consent trigger is needed, because the tag checks CookieYes itself. | Yes |
+| M1 | M | Load the tag, one way only: tick **Load the MarkHub tracking tag** in the plugin (Settings › MarkHub, 1.4; excluded from WP Rocket's delay), **or** in GTM add a **Custom HTML** tag on **All Pages**: `<script src="https://<markhub-api-host>/api/markhub.js" async></script>`. Check it in Preview mode first. No consent trigger is needed, because the tag checks CookieYes itself. | Yes |
 | M2 | M | CookieYes: under **Analytics**, declare the MarkHub storage items (`markhub_vid` in localStorage; `markhub_session` and `markhub_touch` in sessionStorage), so the cookie table is accurate. | Yes |
 | W4 | M | **Fix the pre-consent trackers.** Fire Yandex, Salesloft, factors.ai, GetSiteControl, Clarity, LinkedIn, Ads and lijit only after the matching CookieYes category: use GTM consent checks or CookieYes's own script blocking, and move hard-coded scripts into GTM. | Strongly advised (compliance) |
 | W5 | W | Remove the legacy `analytics.js` (Universal Analytics). Move the AI agent widget off `uat-cdn.nextlevel.ai`. | Advised |
+| W6 | W | Theme `js/ai-widget-init.js`: add the `onAnalyticsEvent` callback (`cms-handover/ai-widget-init.markhub.patch.js`). | Advised |
+| N1 | M | Ask nextlevel.ai to post Jessica conversations to MarkHub (`cms-handover/email-to-nextlevel.md`, `jessica-webhook-spec.md`); share `JESSICA_INTAKE_SECRET` by password manager. | Yes, for Jessica leads |
 | L1 | L | Privacy policy: name MarkHub (first-party analytics and lead scoring, hosted on Solix's AWS) and the purposes. Record MarkHub in the processing register. | Yes |
 | W7 | W | Real gating, if wanted: serve `/documents/*.pdf` only through a signed link issued after the form, or stop linking the PDF from the open pages. | Business decision |
 
-## 5a. Sandbox and staging copies (plugin 1.3, December 2026)
+## 5a. Sandbox and staging copies (plugin 1.3+, December 2026)
 
 A copy of solix.com can be used for testing without touching MarkHub's numbers. Supported: an IP-address host, a
 sub-folder install (`http://100.59.114.135/solix.com/`), plain HTTP, and any host named sandbox, staging, dev, test,

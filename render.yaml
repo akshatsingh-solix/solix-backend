@@ -34,6 +34,12 @@ services:
         generateValue: true
       - key: WP_INTAKE_ALERTS
         sync: false
+      # Jessica, the AI assistant on www.solix.com (nextlevel.ai): its webhook sends conversations and leads with this
+      # key (jessica.py). Observed only, like the forms, unless JESSICA_INTAKE_ALERTS=1.
+      - key: JESSICA_INTAKE_SECRET
+        generateValue: true
+      - key: JESSICA_INTAKE_ALERTS
+        sync: false
       # Sol also learns these WordPress sites' pages, KB and glossary (site_knowledge.py), synced daily.
       - key: SOL_WORDPRESS_SITES
         value: https://www.solix.com

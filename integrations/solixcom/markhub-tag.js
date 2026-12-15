@@ -10,8 +10,17 @@
  * Before consent nothing is written to the browser (except markhub_internal, which staff set on purpose with
  * ?solix_internal=1). Global Privacy Control: the visitor's network is never looked up with third-party providers.
  *
- * After consent: an anonymous visitor id (renewed after 13 months), and page views, engaged reading (45s active), deep scroll (75%),
- * demo/contact/trial clicks, resource views, PDF downloads (by file) and lead-form views, batched to /api/track.
+ * After consent: an anonymous visitor id (renewed after 13 months), and the same journey the prototype site records:
+ * page views, engaged reading (45s active, with the seconds), deep scroll (75%), demo/contact/trial clicks (by kind),
+ * pricing interest, site searches (?s=), resource views, PDF downloads (by file), lead-form views and the visitor
+ * pressing send on a form, batched to /api/track. Every beacon carries the site's host and origin, so MarkHub keeps
+ * www.solix.com journeys apart from the prototype's and links each step to the page on www.solix.com.
+ *
+ * Content tagging: each page view carries the page's WordPress post type and categories/tags (window.markhubPage,
+ * printed by the MarkHub plugin; else read from the <body> classes), so MarkHub types and maps pages it has not
+ * mapped yet. Jessica (the nextlevel.ai assistant): when a conversation starts, the tag records Jessica's user and
+ * session id (chat_start), which is how a lead nextlevel.ai later sends to MarkHub joins this visitor's journey.
+ * The theme can also pass the widget's own events: callbacks.onAnalyticsEvent -> window.markhub.jessicaEvent.
  * Adds a hidden "markhub_visitor_id" field to every form, so the WordPress plugin can link the submission to the
  * visitor's browsing. ?solix_internal=1 marks this browser as Solix staff (kept out of every metric).
  *
@@ -28,6 +37,7 @@
   "use strict";
   if (window.markhub && window.markhub.loaded) return;
 
+  var TAG_VERSION = "2.1.0";
   var cfg = window.markhubConfig || {};
   var script = document.currentScript || document.querySelector('script[src*="/api/markhub.js"]');
   var API = (cfg.api || (script && script.src ? script.src.replace(/\/api\/markhub\.js.*$/, "") : "")).replace(/\/$/, "");
@@ -208,6 +218,8 @@
     for (var k in touch) if (touch[k]) c[k] = touch[k];
     c.lang = (document.documentElement.lang || "en").slice(0, 8);
     c.site = location.host;
+    c.origin = (location.origin + BASE).slice(0, 200); // where this site's pages live, for links in MarkHub
+    c.v = TAG_VERSION;
     if (testSite) c.test = 1;
     if (gpc) c.gpc = 1; // Global Privacy Control: no third-party lookup of the visitor's network
     if (get("localStorage", INTERNAL_KEY) === "1") c.internal = 1;
@@ -243,7 +255,14 @@
   }
 
   // --- what gets tracked -----------------------------------------------------------------------------------------
-  var CTA_RX = /\/(products\/request-demo|company\/contact-sales|company\/contact-us)\b|free-trial|request-demo|contact-sales/i;
+  var CTA_RX = /\/(products\/request-demo|company\/contact-sales|company\/contact-us)\b|free-trial|get-started|request-demo|contact-sales|\/ai\/signup\b|\/signup\b/i;
+  var PRICING_RX = /\/pricing\b|[?&#]pricing\b/i;
+  // The kind of call to action, as the prototype names them: demo, trial or contact.
+  function ctaKind(href) {
+    if (/request-demo|demo/i.test(href)) return "demo";
+    if (/free-trial|get-started|signup/i.test(href)) return "trial";
+    return "contact";
+  }
   var LEAD_FORM_RX = /demo_email|cts_email|new_email|email/;
   var started = false;
 
@@ -288,7 +307,7 @@
     ["mousemove", "keydown", "scroll", "touchstart"].forEach(function (e) { window.addEventListener(e, bump, { passive: true }); });
     var tick = setInterval(function () {
       if (document.visibilityState === "visible" && Date.now() - last < 15000) active += 5;
-      if (!engagedSent && active >= 45) { engagedSent = true; track("engaged"); }
+      if (!engagedSent && active >= 45) { engagedSent = true; track("engaged", { seconds: String(active) }); }
       if (engagedSent && scrollSent) clearInterval(tick);
     }, 5000);
     window.addEventListener("scroll", function () {
@@ -298,7 +317,95 @@
     }, { passive: true });
   }
 
+  // --- content tagging ----------------------------------------------------------------------------------------------
+  // What WordPress knows about this page: post type and categories/tags. From the MarkHub plugin (window.markhubPage)
+  // when it is installed, else from the classes WordPress puts on <body> (single-<post type>, page-id-<n>).
+  function pageContext() {
+    var out = {}, mp = window.markhubPage;
+    if (mp && typeof mp === "object") {
+      if (mp.type) out.wp = String(mp.type).slice(0, 40);
+      var terms = [].concat(mp.categories || [], mp.tags || [], mp.terms || []).filter(Boolean).join(", ");
+      if (terms) out.terms = terms.slice(0, 190);
+      return out;
+    }
+    var cls = (document.body && document.body.className) || "";
+    var m = cls.match(/(?:^|\s)single-(?!format-)([a-z0-9_-]+)/);
+    if (m) out.wp = m[1].slice(0, 40);
+    else if (/(?:^|\s)page-id-\d+/.test(cls)) out.wp = "page";
+    return out;
+  }
+
+  // --- Jessica, the AI assistant (nextlevel.ai AI Agents widget) -----------------------------------------------------
+  var jessicaSeen = "", jessicaTimer = null;
+  function jessicaIds() {
+    var w = window.AiAgentsWebWidget, ids = {};
+    if (!w) return ids;
+    try { var u = typeof w.getUserId === "function" ? w.getUserId() : null; if (u) ids.jessica_user = String(u).slice(0, 120); } catch (e) { /* ignore */ }
+    try {
+      var si = typeof w.getActiveSession === "function" ? w.getActiveSession() : null;
+      if (si && typeof si === "object") {
+        var sid = si.session_id || si.sessionId || si.room_name || si.roomName || si.room || si.id;
+        if (sid) ids.jessica_session = String(sid).slice(0, 120);
+        if (si.agent_id || si.agentId) ids.agent = String(si.agent_id || si.agentId).slice(0, 80);
+      } else if (typeof si === "string") ids.jessica_session = si.slice(0, 120);
+    } catch (e) { /* ignore */ }
+    return ids;
+  }
+  function jessicaStarted() {
+    var ids = jessicaIds(), key = (ids.jessica_session || "") + "|" + (ids.jessica_user || "");
+    if (key === "|" || key === jessicaSeen) return;
+    jessicaSeen = key;
+    track("chat_start", ids);
+    flush(true);
+  }
+  // Works with no change to the widget: checks every few seconds whether a conversation is running.
+  function watchJessica() {
+    if (jessicaTimer) return;
+    jessicaTimer = setInterval(function () {
+      if (!started) return;
+      var w = window.AiAgentsWebWidget;
+      try { if (w && typeof w.isRoomActive === "function" && w.isRoomActive()) jessicaStarted(); } catch (e) { /* ignore */ }
+    }, 4000);
+  }
+  // The widget's own events, passed on by the theme (callbacks.onAnalyticsEvent): opened, started, closed. The widget
+  // calls back with one object, { event: "ai_widget_...", event_name: "DYNAMIC_WIDGET_STARTED", ... }; a bare name
+  // works too.
+  function jessicaEvent(ev) {
+    if (!started) return;
+    var name = ev && typeof ev === "object" ? (ev.event_name || ev.event || "") : ev;
+    name = String(name || "").toUpperCase();
+    if (/OPENED|CHAT_BUTTON_PRESSED/.test(name)) track("chat_open", { widget: /STATIC/.test(name) ? "static" : "dynamic" });
+    else if (/STARTED|RECONNECTED/.test(name)) setTimeout(jessicaStarted, 1500);
+    else if (/DYNAMIC_WIDGET_CLOSED/.test(name)) { jessicaStarted(); track("chat_close"); }
+  }
+
   var wired = false;
+  var lastSent = { form: null, at: 0 };
+  var lastSearch = { q: null, at: 0 };
+
+  // The header search box (form.searchform, field "s"). On www.solix.com its button hands the words to the Jessica
+  // assistant instead of opening a results page, so the search is recorded here, when it is asked.
+  function searched(f) {
+    var input = f && f.querySelector ? f.querySelector('input[name="s"]') : null;
+    var q = input && input.value ? input.value.trim().slice(0, 120) : "";
+    var now = Date.now();
+    if (!q || (lastSearch.q === q && now - lastSearch.at < 3000)) return;
+    lastSearch = { q: q, at: now };
+    track("search", { q: q });
+  }
+
+  // The visitor pressed send on a lead form: a journey step (no points; the WordPress plugin's copy of the accepted
+  // submission is what scores). Sent at once, since a full-page form leaves the page.
+  function formSent(f) {
+    if (!f || f.tagName !== "FORM") return;
+    var names = Array.prototype.map.call(f.querySelectorAll("input[name]"), function (x) { return x.name; }).join(" ");
+    if (!LEAD_FORM_RX.test(names) || /search/i.test(f.className + " " + (f.id || ""))) return;
+    var id = f.id || f.getAttribute("name") || "form", now = Date.now();
+    if (lastSent.form === f && now - lastSent.at < 3000) return; // the click and the submit of one send
+    lastSent = { form: f, at: now };
+    track("form_submit", { form: id.slice(0, 60) });
+    flush(true);
+  }
 
   function start() {
     if (started || !granted()) return;
@@ -306,18 +413,42 @@
     saveTouch();
     session = sessionId();
     if (session.fresh) track("session_start");
-    track(/^\/resources\//.test(sitePath(location.pathname)) ? "resource_view" : "page_view", { title: (document.title || "").slice(0, 150) });
+    var here = sitePath(location.pathname), title = (document.title || "").slice(0, 150);
+    var view = { title: title }, pc = pageContext();
+    if (pc.wp) view.wp = pc.wp;
+    if (pc.terms) view.terms = pc.terms;
+    track(/^\/resources\//.test(here) ? "resource_view" : "page_view", view);
+    watchJessica();
+    // WordPress site search lands on /?s=<query>: the words a visitor searched are a journey step of their own.
+    var q = new URLSearchParams(location.search).get("s");
+    if (q && q.trim()) { lastSearch = { q: q.trim().slice(0, 120), at: Date.now() }; track("search", { q: lastSearch.q }); }
+    if (PRICING_RX.test(here)) track("pricing_intent", { title: title });
     stampForms();
     if (wired) return; // consent withdrawn and given again: the listeners below are already in place
     wired = true;
     watchForms();
     watchReading();
-    document.addEventListener("submit", function () { if (started) stampForms(); }, true);
+    document.addEventListener("submit", function (e) {
+      if (!started) return;
+      if (e.target && e.target.querySelector && e.target.querySelector('input[name="s"]')) { searched(e.target); return; }
+      stampForms();
+      formSent(e.target);
+    }, true);
+    // Most solix.com forms are sent by jQuery from a button click, without a submit event.
+    document.addEventListener("click", function (e) {
+      var b = e.target && e.target.closest ? e.target.closest('button, input[type="submit"], input[type="button"], a[role="button"], .search-btn-pop') : null;
+      var f = b && b.closest ? b.closest("form") : null;
+      if (!f || !started) return;
+      if (f.querySelector('input[name="s"]')) { searched(f); return; }
+      var t = (b.getAttribute("type") || "").toLowerCase();
+      if (t === "submit" || /submit|send|download|request|register|subscribe|get started|sign up/i.test((b.value || b.textContent || "").trim())) formSent(f);
+    }, true);
     document.addEventListener("click", function (e) {
       var a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
       if (!a) return;
       var href = a.getAttribute("href") || "";
-      if (CTA_RX.test(href)) track("cta_click", { cta: (a.textContent || "").trim().slice(0, 60), to: href.slice(0, 150) });
+      if (CTA_RX.test(href)) track("cta_click", { cta: ctaKind(href), label: (a.textContent || "").trim().slice(0, 60), to: href.slice(0, 150) });
+      else if (PRICING_RX.test(href)) track("pricing_intent", { label: (a.textContent || "").trim().slice(0, 60), to: href.slice(0, 150) });
       else if (/\.pdf(\?|#|$)/i.test(href)) {
         // The file's own path (/documents/<kind>/<slug>.pdf) is what the page map knows the product of.
         var filePath = "";
@@ -398,6 +529,7 @@
 
   window.markhub = {
     loaded: true,
+    version: TAG_VERSION,
     openConsent: function () {
       if (cmp === "cookieyes" && typeof window.revisitCkyConsent === "function") window.revisitCkyConsent();
       else showBanner();
@@ -405,6 +537,7 @@
     consent: consent,
     visitorId: visitorId,
     track: track,
+    jessicaEvent: jessicaEvent,
   };
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
