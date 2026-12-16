@@ -14,7 +14,7 @@ import json
 import re
 import uuid
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, List, Optional
 
 from pymongo import UpdateMany, UpdateOne
@@ -530,9 +530,11 @@ async def _context(terr: Optional[dict] = None, members: Optional[list] = None, 
     async def produce():
         half = (await _db().settings.find_one({"key": "scoring"}, {"_id": 0}) or {}).get("half_life_days", scoring.DEFAULT_SETTINGS["half_life_days"])
         import data_quality as dq
-        return {"terr": await territories(), "members": await team_members(), "settings": await radar_settings(), "half": half, "acc": await dq.stats()}
+        import crm
+        return {"terr": await territories(), "members": await team_members(), "settings": await radar_settings(), "half": half, "acc": await dq.stats(),
+                "crm": await crm.settings()}
     ctx = await cache.memo("radar_ctx", "ctx", 30, produce)
-    return (terr or ctx["terr"], ctx["members"] if members is None else members, {**(settings or ctx["settings"]), "_acc": ctx.get("acc")},
+    return (terr or ctx["terr"], ctx["members"] if members is None else members, {**(settings or ctx["settings"]), "_acc": ctx.get("acc"), "_crm": ctx.get("crm") or {}},
             ctx["half"] if half_life is None else half_life)
 
 
@@ -558,16 +560,35 @@ def _compute(company: dict, signals: list, research: Optional[dict], pending: bo
     # Routing: HQ when known, else the majority of the signals' locations. A person's choice wins.
     r = rm.route_company(company["name"], signals, company.get("hq"), terr)
     update.update({"territory": r["territory"], "route_basis": r["basis"], "route_rep": r["rep"], "route_seat": r.get("seat")})
+    crm_cfg = settings.get("_crm") or {}
+    dp = company.get("crm") or {}  # the Digiprise record (crm.py), when the account is in Digiprise
     if company.get("owner_basis") != "manual":
-        email = rep_email(r["rep"], terr, members)
-        update.update({"owner": email, "owner_name": r["rep"], "owner_basis": r["basis"]})
-    # Exclusions: existing customers and accounts already in a live deal never get automated outreach.
+        if dp.get("owner_email") and crm_cfg.get("owner_routing", True):
+            # Digiprise is the system of record for who owns an account: an active owner there routes it here too.
+            update.update({"owner": dp["owner_email"], "owner_name": dp.get("owner"), "owner_basis": "digiprise"})
+        else:
+            email = rep_email(r["rep"], terr, members)
+            update.update({"owner": email, "owner_name": r["rep"], "owner_basis": r["basis"]})
+    # Exclusions: existing customers and accounts already in a live deal never get automated outreach (EchoLocate G1).
     active = [l for l in leads if l.get("stage") in ("sal", "sql", "opportunity", "won")]
     reason = None
-    if company.get("is_customer"):
-        reason = "Existing customer"
+    cooling = None
+    if dp.get("last_closed_on") and dp.get("last_closed_group") in ("lost", "no_opp") and crm_cfg.get("cooling_off_days"):
+        try:
+            age = (datetime.now(timezone.utc).date() - date.fromisoformat(dp["last_closed_on"])).days
+        except ValueError:
+            age = None
+        if age is not None and 0 <= age < int(crm_cfg["cooling_off_days"]):
+            cooling = f"Closed in Digiprise {age} days ago ({'lost' if dp['last_closed_group'] == 'lost' else 'no opportunity'}): cooling off"
+    if dp.get("open_deal_count") and crm_cfg.get("exclude_open_deals", True):
+        reason = (f"Open Digiprise deal: {dp.get('open_deal') or 'a deal'} ({dp.get('open_stage') or 'open'}"
+                  f"{', ' + dp['open_owner'] if dp.get('open_owner') else ''})")
+    elif company.get("is_customer") or (dp.get("customer") and crm_cfg.get("exclude_customers", True)):
+        reason = "Existing customer" + (" in Digiprise" if dp.get("customer") else "")
     elif active:
         reason = f"Active deal in the lead pipeline ({active[0].get('stage', '').upper()})"
+    elif cooling:
+        reason = cooling
     elif not company.get("vendor_override") and rm.is_vendor(company.get("name"), company.get("domains") or (), settings.get("vendor_names") or ()):
         reason = VENDOR_REASON  # a competitor (or Solix itself): kept for competitive intel, never researched or contacted
     if company.get("manual_exclusion"):
@@ -588,6 +609,13 @@ def _compute(company: dict, signals: list, research: Optional[dict], pending: bo
         target = LEAD_STAGE_TO_STATUS.get(l.get("stage"))
         if target in rank and rank[target] > rank.get(status, -1):
             status = target
+    # Digiprise outcomes do the same, so the weekly learning (outbound.learn) counts real pipeline and wins.
+    dp_target = "won" if dp.get("won_deal_count") else "opportunity" if dp.get("open_deal_count") else None
+    if dp_target and rank[dp_target] > rank.get(status, -1):
+        status = dp_target
+    elif (not dp_target and dp.get("last_closed_group") == "lost" and status in rm.SYSTEM_STATUSES and status != "excluded"
+          and (dp.get("last_closed_on") or "") >= (datetime.now(timezone.utc) - timedelta(days=730)).date().isoformat()):
+        status = "lost"  # a loss in the last two years; older ones don't hold an account back
     update["status"] = status
     # Data quality (data_quality.py): how likely each core fact is right, from its sources and their measured accuracy.
     import data_quality as dq

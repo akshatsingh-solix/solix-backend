@@ -744,12 +744,18 @@ def _temp_password() -> str:
 
 
 @router.get("/users", dependencies=[admin_only])
-async def list_users():
-    return await db.users.find({}, {"_id": 0, "password_hash": 0}).sort("created_at", 1).to_list(200)
+async def list_users(me: dict = Depends(get_current_admin)):
+    import core
+    users = await db.users.find({}, {"_id": 0, "password_hash": 0}).sort("created_at", 1).to_list(200)
+    owner = core.is_owner(me)
+    # The owner's own account is a core control: other admins don't see it in the list.
+    return [{**u, "owner": core.is_owner(u)} for u in users if owner or not core.is_owner(u) or u["id"] == me["id"]]
 
 
 @router.post("/users", status_code=201, dependencies=[admin_only])
-async def create_user(body: UserIn):
+async def create_user(body: UserIn, me: dict = Depends(get_current_admin)):
+    import core
+    await core.guard_user_change(me, None, body.role)
     email = body.email.lower()
     if await db.users.find_one({"email": email}, {"_id": 1}):
         raise HTTPException(status_code=409, detail="A user with this email already exists")
@@ -769,6 +775,8 @@ async def update_user(user_id: str, body: UserPatch, me: dict = Depends(get_curr
         raise HTTPException(status_code=404, detail="User not found")
     if user_id == me["id"] and (body.disabled or (body.role and body.role != "admin")):
         raise HTTPException(status_code=400, detail="You can't remove your own admin access")
+    import core
+    await core.guard_user_change(me, target, body.role, disabling=bool(body.disabled))
     changes = {k: v for k, v in body.model_dump(exclude={"reset_password"}).items() if v is not None}
     out: dict = {}
     if body.reset_password:

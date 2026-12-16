@@ -33,6 +33,7 @@ LEVELS = ["none", "view", "edit", "full"]
 RANK = {lv: i for i, lv in enumerate(LEVELS)}
 
 FEATURES: Dict[str, dict] = {
+    "crm": {"label": "CRM (Digiprise deals, companies, contacts, revenue reports)", "paths": ("crm",)},
     "dashboard": {"label": "Dashboard and reports", "paths": ("reports", "stats", "notifications", "home", "intelligence")},
     "leads": {"label": "Leads", "paths": ("leads", "leads-export", "views", "scoring")},
     "radar": {"label": "Radar (accounts, signals, deep dives)", "paths": ("radar",)},
@@ -64,11 +65,12 @@ def _template(edit: tuple, default: str = "view") -> Dict[str, str]:
 # roles in each endpoint's role check.
 DEFAULT_ROLES: Dict[str, Dict[str, str]] = {
     "admin": {f: "full" for f in FEATURES},
-    "sales": _template(("leads", "radar", "outbound", "compliance", "events", "inbox")),
-    "editor": _template(("content", "seo", "website", "migrate", "events", "sol")),
+    "sales": _template(("leads", "radar", "outbound", "compliance", "events", "inbox", "crm")),
+    "editor": {**_template(("content", "seo", "website", "migrate", "events", "sol")), "crm": "none"},
     "viewer": _template(()),
-    "compliance": _template(("compliance",)),
+    "compliance": {**_template(("compliance",)), "crm": "none"},
 }
+CRM_SCOPES = {"all": "All deals", "team": "Their team's deals", "own": "Only their own deals"}
 
 
 def feature_for_path(path: str) -> Optional[str]:
@@ -121,8 +123,14 @@ def dashboard_for(user: dict, cfg: dict) -> str:
 async def profile(user: dict) -> dict:
     """What the admin needs to shape itself for this user: levels, switched-off features, dashboard."""
     cfg = await config()
+    import core
+    import crm
+    sc = await crm.scope_for(user)
+    owner = core.is_owner(user)
+    delegated = (await core.config())["delegated"]
     return {"access": effective_from(user, cfg), "dashboard": dashboard_for(user, cfg), "seniority": user.get("seniority") or "individual",
-            "disabled_features": cfg["disabled"]}
+            "disabled_features": cfg["disabled"], "owner": owner, "crm_scope": sc["scope"],
+            "core_controls": list(core.CONTROLS) if owner else (delegated if user.get("role") == "admin" else [])}
 
 
 async def check_request(user: dict, request: Request) -> None:
@@ -174,6 +182,7 @@ class UserAccessIn(BaseModel):
     access: Optional[Dict[str, Optional[str]]] = None  # feature -> level, or null to follow the role
     seniority: Optional[str] = None
     dashboard: Optional[str] = None  # "" follows the role
+    crm_scope: Optional[str] = None  # all | team | own; "" follows the role
 
 
 @router.get("", dependencies=[_admin_dep()])
@@ -182,7 +191,8 @@ async def get_access():
     users = await _db().users.find({}, {"_id": 0, "password_hash": 0}).sort("created_at", 1).to_list(500)
     return {"features": [{"key": k, "label": v["label"]} for k, v in FEATURES.items()], "levels": LEVELS, "roles": cfg["roles"], "role_labels": ROLE_LABELS,
             "disabled": cfg["disabled"], "role_dashboards": cfg["role_dashboards"], "dashboards": DASHBOARDS, "seniority": SENIORITY,
-            "users": [{**{k: u.get(k) for k in ("id", "email", "name", "role", "disabled", "seniority", "dashboard")}, "overrides": u.get("access") or {},
+            "crm_scopes": CRM_SCOPES,
+            "users": [{**{k: u.get(k) for k in ("id", "email", "name", "role", "disabled", "seniority", "dashboard", "crm_scope")}, "overrides": u.get("access") or {},
                        "effective": effective_from(u, cfg), "lands_on": dashboard_for(u, cfg)} for u in users]}
 
 
@@ -233,6 +243,13 @@ async def put_user_access(user_id: str, body: UserAccessIn):
             sets["dashboard"] = body.dashboard
         else:
             raise HTTPException(status_code=422, detail="Unknown dashboard")
+    if body.crm_scope is not None:
+        if body.crm_scope == "":
+            unsets["crm_scope"] = ""
+        elif body.crm_scope in CRM_SCOPES:
+            sets["crm_scope"] = body.crm_scope
+        else:
+            raise HTTPException(status_code=422, detail="Unknown CRM scope")
     update = {**({"$set": sets} if sets else {}), **({"$unset": unsets} if unsets else {})}
     if update:
         await _db().users.update_one({"id": user_id}, update)

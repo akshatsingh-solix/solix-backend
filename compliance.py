@@ -20,6 +20,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import logging
 import os
 import re
 import uuid
@@ -35,6 +36,8 @@ import radar_model as rm
 import scoring
 from auth import get_current_admin, require_roles
 from database import now_iso
+
+logger = logging.getLogger("solix.compliance")
 
 router = APIRouter(prefix="/api/admin/compliance", tags=["compliance"], dependencies=[Depends(get_current_admin)])
 public = APIRouter(prefix="/api/outbound", tags=["outbound-public"])
@@ -195,6 +198,17 @@ async def gate(contact: dict, company: Optional[dict], settings: Optional[dict] 
             reasons.append(f"Already in the sales pipeline ({lead['stage'].upper()}{owned})")
         elif (lead or {}).get("stage") in ("mql", "sal") and owned:
             warnings.append(f"Inbound {lead['stage'].upper()}{owned}: check with them before sequencing")
+    # Digiprise (crm.py): an open deal, an existing customer or a recent loss stops automated outreach (G1); a person a
+    # rep is working in Digiprise is flagged.
+    try:
+        import crm
+        crm_reasons, crm_warnings = await crm.gate_findings(email or None, company)
+        for r in crm_reasons:
+            if not (company or {}).get("excluded_reason") or r.split(":")[0] not in company["excluded_reason"]:
+                reasons.append(r)
+        warnings += crm_warnings
+    except Exception:  # the CRM must never break the gate's other checks
+        logger.exception("CRM gate check failed")
     status = contact.get("email_status") or "unchecked"
     if status == "invalid":
         reasons.append("Email address is invalid or has bounced")
