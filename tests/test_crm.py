@@ -267,3 +267,11 @@ def test_webhook_needs_a_valid_signature(app):
     assert client.post("/api/integrations/digiprise/webhook", content=body2, headers={"X-Digiprise-Signature": sig2}).json()["duplicates"] == 0
     assert run(db.crm_deals.find_one({"external_id": "dp-77"}))["amount"] == 9000
     assert run(db.crm_deals.count_documents({"name": "Hooked deal"})) == 1
+
+
+def test_home_and_golive_show_the_crm(app):
+    client, _ = app
+    home = client.get("/api/admin/home", params={"view": "manager"}).json()
+    assert home["data"]["crm"]["open_count"] >= 1
+    checks = {c["key"]: c for c in client.get("/api/admin/pipeline/readiness").json()["checks"]}
+    assert checks["crm_data"]["state"] == "ok" and checks["digiprise_sync"]["state"] == "info"

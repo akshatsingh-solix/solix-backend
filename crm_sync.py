@@ -333,7 +333,8 @@ async def sync(objects: Optional[List[str]] = None, *, full: bool = False, by: s
         out["links"] = await crm.relink()
         await crm.snapshot()
         run["counts"] = {f"{o}_{k}": v for o, t in out.items() if isinstance(t, dict) for k, v in t.items() if isinstance(v, (int, float))}
-    await _db().settings.update_one({"key": "digiprise_connection"}, {"$set": {"state.last_sync": {"at": now_iso(), "by": by, "result": out}}}, upsert=True)
+    await _db().settings.update_one({"key": "digiprise_connection"}, {"$set": {"state.last_sync": {"at": now_iso(), "by": by, "result": out,
+                                       "ok": not any(isinstance(t, dict) and t.get("error") for t in out.values())}}}, upsert=True)
     return out
 
 

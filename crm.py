@@ -751,6 +751,29 @@ async def deals_for(user: dict, f: Optional[Filters] = None) -> List[dict]:
     return apply_filters(deals, f) if f else deals
 
 
+async def home_summary(user: dict) -> Optional[dict]:
+    """The CRM card on Home: this person's (or team's) pipeline in a few numbers, and what needs them."""
+    if not await _db().crm_deals.find_one({}, {"_id": 1}):
+        return None
+    deals = await deals_for(user)
+    today = _today()
+    qs, qe = preset_period("this_quarter", today)
+    open_ = [d for d in deals if d.get("stage_group") == "open"]
+    amt = lambda ds: round(sum(d.get("amount") or 0 for d in ds), 2)
+    won_q = [d for d in deals if d.get("stage_group") == "won" and in_period(d, "closed_on", qs, qe)]
+    closing = sorted((d for d in open_ if in_period(d, "close_date", qs, qe)), key=lambda d: d.get("close_date") or "")
+    overdue = sorted((d for d in open_ if d.get("overdue")), key=lambda d: -(d.get("amount") or 0))
+    since = (date.fromisoformat(today) - timedelta(days=7)).isoformat()
+    ids = {d["id"] for d in deals}
+    moves = await _db().crm_deal_events.find({"at": {"$gte": since}, "source": {"$ne": "derived"}, "kind": {"$ne": "note"}}, {"_id": 0}) \
+        .sort("at", -1).to_list(400)
+    names = {d["id"]: d.get("name") for d in deals}
+    moves = [{**m, "deal_name": names.get(m["deal_id"]), "label": cm.MOVEMENT_LABELS.get(m["kind"], m["kind"])} for m in moves if m["deal_id"] in ids][:8]
+    return {"scope": (await scope_for(user))["scope"], "open_amount": amt(open_), "open_count": len(open_),
+            "won_quarter": amt(won_q), "won_quarter_count": len(won_q), "closing_quarter": amt(closing), "closing_quarter_count": len(closing),
+            "overdue_count": len(overdue), "overdue": [_deal_row(d) for d in overdue[:5]], "closing": [_deal_row(d) for d in closing[:5]], "moves": moves}
+
+
 # --- Measures ------------------------------------------------------------------------------------------------------
 
 MEASURES = {

@@ -194,6 +194,40 @@ api_tool("reports_overview", "Pipeline and marketing report: leads by source and
          examples=("how is pipeline looking", "marketing report", "how many MQLs this month", "what did outbound contribute to pipeline", "funnel conversion"))
 
 
+# --- CRM (Digiprise deals, companies, contacts) ---------------------------------------------------------------------
+
+PERIOD = {"type": "string", "enum": ["this_month", "last_month", "this_quarter", "last_quarter", "ytd", "last_year", "last_30_days", "last_90_days",
+                                     "last_12_months", "all"]}
+api_tool("crm_overview", "CRM pipeline at a glance: open and weighted pipeline, won this quarter and year to date vs last year, win rate, overdue and "
+         "stalled deals, funnel by stage, top open deals.", access="read", feature="crm", method="GET", path="/api/admin/crm/overview",
+         props={"owner": S, "family": S, "region": S},
+         examples=("how is the sales pipeline", "won revenue this quarter", "how much is in pipeline", "what's our win rate", "revenue vs last year",
+                   "crm overview", "deals closing this quarter"))
+api_tool("crm_deals_search", "Find Digiprise deals by name or company, rep, stage, product family, region, outcome or close period.", access="read",
+         feature="crm", method="GET", path="/api/admin/crm/deals",
+         props={"q": S, "owner": S, "stage_group": {"type": "string", "enum": ["open", "won", "lost", "no_opp", "review"]}, "family": S, "region": S,
+                "preset": PERIOD, "basis": {"type": "string", "enum": ["closed_on", "created_date", "close_date"]}, "sort": S, "per_page": PAGE},
+         examples=("biggest open deals", "deals won last quarter", "show Mike's open deals", "archiving deals in EMEA", "deals lost this year",
+                   "find the McDonalds deal"))
+api_tool("crm_deal_get", "One deal in full: stage, amount, dates, products, company, contacts and its change history.", access="read", feature="crm",
+         method="GET", path="/api/admin/crm/deals/{deal_id}", props={"deal_id": ID}, required=("deal_id",),
+         examples=("open this deal", "deal history", "when did this deal move stage", "who is on this deal"))
+api_tool("crm_compare", "Compare revenue and deals by rep, product, product family, region, quarter or month, against the previous period or last year.",
+         access="read", feature="crm", method="GET", path="/api/admin/crm/analytics",
+         props={"group": {"type": "string", "enum": ["owner", "product", "family", "region", "country", "deal_type", "stage_label", "pipeline", "quarter",
+                                                    "month", "year"]},
+                "preset": PERIOD, "compare": {"type": "string", "enum": ["prev", "yoy"]}, "basis": {"type": "string", "enum": ["closed_on", "created_date", "close_date"]},
+                "owner": S, "family": S, "region": S},
+         examples=("won revenue by rep this year vs last year", "revenue by product this quarter", "compare regions", "which product grew most",
+                   "rep leaderboard", "quarterly revenue trend"))
+api_tool("crm_movement", "What moved in the pipeline in a period: new, won, lost and closed deals, stage moves, amount and close-date changes, by rep and product.",
+         access="read", feature="crm", method="GET", path="/api/admin/crm/movement", props={"preset": PERIOD, "owner": S, "family": S},
+         examples=("what changed in the pipeline this week", "deals that moved stage", "pipeline movement last 30 days", "which deals slipped",
+                   "pushed out close dates"))
+api_tool("crm_lookup", "Digiprise record for a person or company: their company, open and past deals, owner and customer status.", access="read",
+         feature="crm", method="GET", path="/api/admin/crm/lookup", props={"email": S, "domain": S},
+         examples=("is acme a customer", "do we have a deal with this company", "who owns globex in the CRM", "crm history for jane@acme.com"))
+
 # --- Outbound (EchoLocate) ----------------------------------------------------------------------------------------
 
 async def _approve_check(args: dict, cur, ctx) -> List[str]:
