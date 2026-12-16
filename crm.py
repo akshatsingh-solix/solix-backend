@@ -80,6 +80,8 @@ async def ensure_indexes() -> None:
         db.crm_companies.create_index([("open_amount", -1)]),
         db.crm_contacts.create_index("id", unique=True), db.crm_contacts.create_index("match_key", unique=True),
         db.crm_contacts.create_index("email"), db.crm_contacts.create_index("company_id"), db.crm_contacts.create_index("email_domain"),
+        db.crm_contacts.create_index([("last_activity", -1), ("created_date", -1)]), db.crm_companies.create_index([("open_amount", -1), ("deal_count", -1)]),
+        db.crm_companies.create_index([("won_amount", -1), ("deal_count", -1)]),
         db.crm_deal_events.create_index([("deal_id", 1), ("at", -1)]), db.crm_deal_events.create_index([("at", -1), ("kind", 1)]),
         db.crm_imports.create_index([("created_at", -1)]), db.crm_snapshots.create_index("date", unique=True),
         db.crm_reports.create_index("id", unique=True),
@@ -1056,7 +1058,7 @@ async def overview(user: dict, f: Filters) -> dict:
             y, mth = y - 1, mth + 12
         key = f"{y}-{mth:02d}"
         won_m = [d for d in deals if d.get("stage_group") == "won" and (d.get("closed_on") or "")[:7] == key]
-        created_m = [d for d in deals if (d.get("created_date") or "")[:7] == key]
+        created_m = [d for d in deals if (d.get("created_date") or "")[:7] == key and d.get("stage_group") != "review"]
         lost_m = [d for d in deals if d.get("stage_group") == "lost" and (d.get("closed_on") or "")[:7] == key]
         months.append({"month": key, "won": amt(won_m), "won_count": len(won_m), "created": amt(created_m), "created_count": len(created_m),
                        "lost": amt(lost_m)})

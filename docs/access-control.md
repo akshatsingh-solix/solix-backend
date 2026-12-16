@@ -60,3 +60,21 @@ on the Dashboard page to see what each team sees. Each view only shows areas the
 * `GET /api/auth/me` returns `access`, `dashboard`, `seniority` and `disabled_features` for the signed-in user.
 * `GET/PUT /api/admin/access` and `PUT /api/admin/access/users/{id}` (admins) manage the above.
 * `GET /api/admin/home` returns the data for the caller's dashboard (`?view=` lets admins pick one).
+
+## Core controls (owner only)
+
+Some settings stay with the owner, not other admins. Owners are listed in `OWNER_EMAILS` (default
+`ADMIN_EMAIL`); more can be added in Settings → Core controls. For anyone else these settings are hidden
+and their API answers 404.
+
+| Control | Covers |
+|---|---|
+| Integrations and connections | Slack, Digiprise push, Instantly, Radar data-source keys, outbox retry |
+| Digiprise CRM connection | API address and token, webhook secret, sync schedule, Sync now, log |
+| CRM imports and field mapping | Uploading Digiprise exports, mapping, owner routing, relinking |
+| Users and access | Role templates, features switched off, CRM deal scope, admin rights |
+| AI tools policy and MCP tokens | Which AI tools may write; write tokens |
+| Live sending and compliance rules | Compliance settings, signal-weight auto-apply |
+| Bulk data changes | Radar bulk import, website migration, internal-traffic rules |
+
+The owner can delegate any one of them to all admins with a switch; every change is logged.

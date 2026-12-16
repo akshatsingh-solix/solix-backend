@@ -229,6 +229,12 @@ services:
         sync: false
       - key: DIGIPRISE_TOKEN
         sync: false
+      - key: DIGIPRISE_API_TOKEN
+        sync: false
+      - key: DIGIPRISE_WEBHOOK_SECRET
+        sync: false
+      - key: OWNER_EMAILS
+        sync: false
       - key: OPS_TOKEN
         generateValue: true
       # Signs unsubscribe links; its own value so rotating JWT_SECRET never breaks them.
