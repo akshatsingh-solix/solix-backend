@@ -462,6 +462,12 @@ async def background_loop() -> None:
                 await radar_schedule()
             except Exception:  # noqa: BLE001
                 logger.exception("radar schedule check failed")
+        if n % 5 == 2:
+            try:  # Digiprise pull, when the connection is on and its interval has passed (crm_sync.py)
+                import crm_sync
+                await crm_sync.maybe_sync()
+            except Exception:  # noqa: BLE001
+                logger.exception("Digiprise sync failed")
         try:
             jobs = ["outbox"]
             if n % 10 == 0:

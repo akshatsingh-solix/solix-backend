@@ -225,6 +225,13 @@ app.include_router(home.router)
 import intelligence  # noqa: E402
 app.include_router(intelligence.router)
 app.include_router(internal_traffic.router)
+import crm  # noqa: E402 - the CRM inside MarkHub: Digiprise deals, companies, contacts, movement and reports
+import crm_sync  # noqa: E402
+import core  # noqa: E402 - the owner's core controls
+app.include_router(crm_sync.router)  # before crm.router: /crm/connection must not match /crm/{...}
+app.include_router(crm_sync.public)
+app.include_router(crm.router)
+app.include_router(core.router)
 
 # Innermost first: readable JSON errors, then idempotent writes (resilience.py). Both sit inside CORS, so the
 # browser can always read what they send instead of reporting a bare "Network Error".
@@ -366,6 +373,9 @@ async def on_startup():
         db.idempotency.create_index("expires_at", expireAfterSeconds=0),
     )
     await internal_traffic.ensure_indexes()
+    await crm.ensure_indexes()
+    await asyncio.gather(db.crm_webhook_events.create_index("key", unique=True), db.crm_webhook_events.create_index("at"),
+                         db.core_audit.create_index([("at", -1)]), db.crm_connection_log.create_index([("at", -1)]))
     await seed_admin()
     # Build the tool router's indexes now, so the first request routes in well under a millisecond, not ~13 ms.
     import tool_registry
@@ -385,6 +395,7 @@ async def on_startup():
     # of them but one, or run one separate worker container with OPS_LOOP=1 and the rest with 0.
     if os.environ.get("OPS_LOOP", "1") != "0":
         await resume_interrupted()  # website migration jobs cut short by a restart
+        asyncio.create_task(crm.resume_imports())  # CRM imports cut short by a restart
         asyncio.create_task(_rescore_loop())
         import site_knowledge
         if site_knowledge.sites():  # Sol learns www.solix.com (SOL_WORDPRESS_SITES); daily, after a warm-up

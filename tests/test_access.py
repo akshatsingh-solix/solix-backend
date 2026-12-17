@@ -114,7 +114,7 @@ def test_role_template_change_applies_to_everyone_in_role(admin):
     bad = admin.put("/api/admin/access", json={"roles": {"compliance": {"radar": "owner"}}})
     assert bad.status_code == 422
     # Only admins manage access.
-    assert comp.get("/api/admin/access").status_code == 403
+    assert comp.get("/api/admin/access").status_code == 404  # owner-only settings are hidden, not just refused
 
 
 def test_only_the_owner_or_admin_edits_an_account(admin):

@@ -88,7 +88,9 @@ async def get_current_admin(request: Request) -> dict:
     user = await cache.memo("users", sub, 30, lambda: db.users.find_one({"id": sub, "role": {"$in": list(ROLES)}}, {"_id": 0, "password_hash": 0}))
     if not user or user.get("disabled"):
         raise HTTPException(status_code=401, detail="User not found")
+    import core
     import permissions
+    await core.check_request(user, request)  # the owner's core controls are hidden from everyone else (core.py)
     await permissions.check_request(user, request)  # no access below "view" on the feature this API belongs to
     return user
 
@@ -119,6 +121,10 @@ class AdminUser(BaseModel):
     dashboard: Optional[str] = None
     seniority: Optional[str] = None
     disabled_features: Optional[List[str]] = None
+    # The owner (core.py) and the core controls this person may use; their CRM data scope (all / team / own).
+    owner: Optional[bool] = None
+    core_controls: Optional[List[str]] = None
+    crm_scope: Optional[str] = None
 
 
 class LoginResponse(BaseModel):

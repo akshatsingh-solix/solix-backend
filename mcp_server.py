@@ -318,6 +318,10 @@ class TokenIn(BaseModel):
 async def create_token(body: TokenIn, user: dict = Depends(get_current_admin)):
     if body.mode == "write" and user.get("role") == "viewer":
         raise HTTPException(status_code=403, detail="Read-only users can only create read tokens")
+    import core
+    if body.mode == "write" and not await core.allowed(user, "ai_tools"):
+        # A token that lets an outside assistant change data is a connection: the owner's call.
+        raise HTTPException(status_code=403, detail="Only the owner can create write tokens")
     out = await issue_token(user, body.mode, body.days, body.label)
     base = (os.environ.get("PUBLIC_API_URL") or "").rstrip("/")
     out["endpoint"] = f"{base}/api/mcp" if base else "/api/mcp"
@@ -327,14 +331,16 @@ async def create_token(body: TokenIn, user: dict = Depends(get_current_admin)):
 
 @router.get("/mcp-tokens")
 async def list_tokens(user: dict = Depends(get_current_admin)):
-    q = {} if user.get("role") == "admin" else {"user_id": user["id"]}
+    import core
+    q = {} if await core.allowed(user, "ai_tools") else {"user_id": user["id"]}
     return {"items": await _db().mcp_tokens.find(q, {"_id": 0, "hash": 0}).sort("created_at", -1).to_list(200)}
 
 
 @router.delete("/mcp-tokens/{jti}", status_code=204)
 async def revoke_token(jti: str, user: dict = Depends(get_current_admin)):
     rec = await _db().mcp_tokens.find_one({"jti": jti}, {"_id": 0})
-    if not rec or (rec["user_id"] != user["id"] and user.get("role") != "admin"):
+    import core
+    if not rec or (rec["user_id"] != user["id"] and not await core.allowed(user, "ai_tools")):
         raise HTTPException(status_code=404, detail="Token not found")
     await _db().mcp_tokens.update_one({"jti": jti}, {"$set": {"revoked": True, "revoked_by": user["email"], "revoked_at": _now().isoformat()}})
     return Response(status_code=204)

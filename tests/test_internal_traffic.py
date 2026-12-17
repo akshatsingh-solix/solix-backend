@@ -235,8 +235,8 @@ def test_sales_can_flag_but_not_change_the_rules(client):
     rep = TestClient(server.app)
     tok = rep.post("/api/auth/login", json={"email": "rep.internal@example.com", "password": r.json()["temporary_password"]}).json()["access_token"]
     rep.headers.update({"Authorization": f"Bearer {tok}"})
-    assert rep.put("/api/admin/internal", json={"domains": ["example.com"]}).status_code == 403
-    assert rep.post("/api/admin/internal/rescan").status_code == 403
+    assert rep.put("/api/admin/internal", json={"domains": ["example.com"]}).status_code == 404  # owner-only settings are hidden, not just refused
+    assert rep.post("/api/admin/internal/rescan").status_code == 404
     lead = _lead("buyer@prospect.example")
     assert rep.post(f"/api/admin/leads/{lead['id']}/internal", json={"internal": True}).status_code == 200
     assert rep.post("/api/admin/internal/this-browser", json={"visitor_id": "visitor-rep-laptop"}).status_code == 200

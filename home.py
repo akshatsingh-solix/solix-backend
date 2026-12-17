@@ -113,10 +113,24 @@ async def _compliance(user: dict, access: dict) -> dict:
 BUILDERS = {"rep": _rep, "manager": _manager, "marketing": _marketing, "compliance": _compliance}
 
 
+async def _with_crm(builder, user: dict, access: dict) -> dict:
+    out = await builder(user, access)
+    if permissions.RANK[access.get("crm", "none")] >= 1:
+        import crm
+        try:
+            card = await crm.home_summary(user)
+        except Exception:  # Home always opens, even if the CRM card can't be built
+            card = None
+        if card:
+            out["crm"] = card
+    return out
+
+
 @router.get("")
 async def home(user: dict = Depends(get_current_admin), view: str = ""):
     prof = await permissions.profile(user)
     variant = view if view in permissions.DASHBOARDS and (user.get("role") == "admin" or view == prof["dashboard"]) else prof["dashboard"]
     builder = BUILDERS.get(variant)
     return {"dashboard": variant, "dashboards": permissions.DASHBOARDS if user.get("role") == "admin" else {variant: permissions.DASHBOARDS[variant]},
-            "data": await builder(user, prof["access"]) if builder else None}
+            "data": await _with_crm(builder, user, prof["access"]) if builder and variant in ("rep", "manager") else
+            await builder(user, prof["access"]) if builder else None}

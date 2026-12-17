@@ -1,0 +1,846 @@
+"""MarkHub CRM: the Digiprise data model and its clean-up rules, kept free of I/O like scoring.py and radar_model.py.
+
+Digiprise is Solix's CRM. MarkHub keeps a working copy of its three core objects - deals, companies and contacts - so
+EchoLocate, the Radar, Leads and the dashboards can see real pipeline and revenue. The same rules read every way the
+data arrives:
+
+* a CSV export from Digiprise (Settings > CRM > Import), today;
+* the Digiprise API (pull) and its webhook (push), once the connection is switched on.
+
+Each source field is found by name through `FIELDS` (the CSV header, the API property name, or a mapping an owner
+saved), so the API handshake only needs the mapping confirmed, not new code.
+
+Old records rarely carry every attribute. Nothing here invents a value: a missing amount is "not recorded" (None),
+never $0; every record lists its `gaps`, gets a `quality` (complete / partial / sparse) and a `legacy` flag when it
+predates `LEGACY_BEFORE`, and odd values (a close date in 2099, a won deal with no amount) become `warnings`.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import unicodedata
+from datetime import date, datetime
+from typing import Dict, Iterable, List, Optional, Tuple
+
+OBJECTS = ("deal", "company", "contact")
+OBJECT_LABELS = {"deal": "Deals", "company": "Companies", "contact": "Contacts"}
+LEGACY_BEFORE = "2020-01-01"
+LARGE_AMOUNT = 25_000_000  # a single deal above this is flagged for a check
+EMPTY = {"", "--", "-", "n/a", "na", "null", "none", "nan", "undefined", "(no value)", "."}
+
+# --- Field map -----------------------------------------------------------------------------------------------------
+# key: MarkHub field. type: how the value is read. aliases: the names Digiprise uses (CSV headers seen in the
+# 16 Dec 2026 exports, plus the property names its API is expected to send). Matching ignores case and punctuation.
+# critical: counted in a record's completeness (what a reader needs to trust the number).
+
+F = lambda key, label, type_="text", *aliases, critical=False: {"key": key, "label": label, "type": type_, "aliases": list(aliases), "critical": critical}
+
+FIELDS: Dict[str, List[dict]] = {
+    "deal": [
+        F("external_id", "Digiprise deal ID", "text", "Deal ID", "Record ID", "hs_object_id", "dealId", "deal_id", "id"),
+        F("name", "Deal name", "text", "Deal Name", "dealname", critical=True),
+        F("stage_raw", "Stage", "text", "Deal Stage", "dealstage", "stage", critical=True),
+        F("pipeline", "Pipeline", "text", "Pipeline"),
+        F("amount_raw", "Amount", "money", "Total Amount", "Amount", "amount", critical=True),
+        F("amount_company_currency", "Amount in company currency", "money", "Amount in company currency", "amount_in_home_currency"),
+        F("currency", "Currency", "text", "Currency Code", "deal_currency_code"),
+        F("arr", "Annual recurring revenue", "money", "AnnualRecurringRevenue", "Annual Recurring Revenue", "hs_arr"),
+        F("license_amount", "Licence amount", "money", "LicenseAmount", "License Amount"),
+        F("service_amount", "Services amount", "money", "ServiceAmount", "Service Amount"),
+        F("support_amount", "Support amount", "money", "SupportAmount", "Support Amount"),
+        F("partner_amount", "Partner amount", "money", "Partner Amount"),
+        F("total_contract_value", "Total contract value", "money", "Total contract value", "tcv"),
+        F("forecast_amount", "Forecast amount", "money", "Forecast amount"),
+        F("weighted_amount_raw", "Weighted amount", "money", "Weighted amount", "Weighted amount in company currency"),
+        F("probability_raw", "Probability (%)", "number", "Deal probability", "hs_deal_stage_probability", "probability"),
+        F("forecast_category", "Forecast category", "text", "Forecast category", "hs_manual_forecast_category"),
+        F("close_date", "Close date", "date", "Close Date", "closedate", critical=True),
+        F("created_date", "Created", "date", "CreatedDate", "Create Date", "createdate", "created_at", critical=True),
+        F("last_modified", "Last modified", "date", "LastModifiedDate", "Last Modified Date", "hs_lastmodifieddate", "updated_at"),
+        F("last_activity", "Last activity", "date", "LastActivityDate", "Last Activity Date", "notes_last_updated"),
+        F("entered_stage_date", "In current stage since", "date", "Date entered current stage", "hs_date_entered_current_stage"),
+        F("won_date", "Won on", "date", 'Date entered "Closed Won (S)"', "hs_closed_won_date"),
+        F("lost_date", "Lost on", "date", 'Date entered "Closed Lost (S)"'),
+        F("no_opp_date", "Closed (no opportunity) on", "date", 'Date entered "Closed No Opp (S)"'),
+        F("qualified_date", "Qualified on", "date", 'Date entered "Qualified (S)"'),
+        F("owner_assigned_date", "Owner assigned", "date", "Owner assigned date"),
+        F("last_meeting", "Last meeting", "date", "Last meeting date", "Date Of Last Meeting Booked"),
+        F("last_contacted", "Last contacted", "date", "Last Contacted"),
+        F("days_to_close_raw", "Days to close", "number", "Days to close", "days_to_close"),
+        F("time_in_stage_raw", "Time in current stage", "text", "Time in current stage"),
+        F("owner_raw", "Deal owner", "text", "Deal Owner", "hubspot_owner_id", "owner", "owner_name", critical=True),
+        F("account_owner_raw", "Account owner", "text", "Account Owner"),
+        F("closing_rep", "Closing rep", "text", "ClosingRep"),
+        F("created_by", "Created by", "text", "CreatedBy", "Created By"),
+        F("company_name", "Company", "text", "Associated Company", "company", "company_name", "associatedcompanyname", critical=True),
+        F("company_external_id", "Digiprise company ID", "text", "Associated Company ID", "associatedcompanyid", "company_id"),
+        F("contact_names_raw", "Contacts", "text", "contact", "Contact", "Associated Contact", "contacts"),
+        F("contact_emails_raw", "Contact emails", "text", "Contact Email", "contact_email", "contact_emails"),
+        F("contact_count", "Number of contacts", "number", "Number of Associated Contacts", "num_associated_contacts"),
+        F("products_raw", "Products", "text", "Product(s)", "Products", "product", critical=True),
+        F("line_items", "Line items", "number", "Number of Associated Line Items"),
+        F("deal_type_raw", "Deal type", "text", "DealType", "Deal Type", "dealtype", critical=True),
+        F("region_raw", "Region", "text", "Deal Region", "Region", "region", critical=True),
+        F("country_raw", "Country", "text", "Country/Region", "Country", "country"),
+        F("state", "State / region", "text", "State/Region", "state"),
+        F("postal_code", "Postal code", "text", "Postal Code"),
+        F("territory_raw", "Sales territory", "text", "Sales Territory", "territory", "territory_owner"),
+        F("team", "Sales team", "text", "HubSpot Team", "Team", "hubspot_team_id"),
+        F("source_raw", "Deal source", "text", "PrimaryDealSource", "Primary Deal Source", "deal_source"),
+        F("secondary_source", "Secondary source (marketing)", "text", "Secondary Deal Source (Marketing)"),
+        F("marketing_influenced", "Marketing influenced", "text", "Marketing Influenced Deal"),
+        F("heard_about", "How they heard about Solix", "text", "How did they hear about Solix?"),
+        F("original_traffic_source", "Original traffic source", "text", "Original Traffic Source"),
+        F("mql_sql", "MQL / SQL", "text", "MqlSql"),
+        F("license_type", "Licence type", "text", "License Type"),
+        F("deployment", "Deployment", "text", "Deployment"),
+        F("deployment_type", "Deployment type", "text", "Deployment Type", "Deployment preference"),
+        F("term_months", "Term (months)", "number", "Term (Months)"),
+        F("health", "Pipeline health", "text", "Pipeline Health Status"),
+        F("deal_score", "Deal score", "number", "Deal Score"),
+        F("priority", "Priority", "text", "Priority"),
+        F("next_step", "Next step", "longtext", "Next step", "hs_next_step"),
+        F("notes", "Notes", "longtext", "Notes"),
+        F("notes_digiprise", "Notes from Digiprise", "longtext", "Notes From DigiPrise"),
+        F("loss_reason", "Loss reason", "text", "Loss Reason", "closed_lost_reason"),
+        F("no_opp_reason", "No-opportunity reason", "text", "No Opp Reason"),
+        F("competition", "Competition", "text", "Competition", "Competing"),
+        F("partner", "Partner", "text", "Partner", "Solix Partner"),
+        F("partner_type", "Partner type", "text", "Partner Type", "Partner Involvement"),
+        F("lead_from_partner", "Lead from partner", "text", "Lead From Partner"),
+        F("budget", "Budget", "text", "Budget", "Budget Confirmed", "Bdr Budget"),
+        F("bdr_name", "BDR", "text", "Bdr Name"),
+        F("presales", "Presales", "text", "Primary Presales Resource", "Presales Rep"),
+        F("use_case", "Business use case", "longtext", "Business Use Case"),
+        F("source_systems", "Source systems in scope", "longtext", "What source systems are included in this project?", "Names of applications/sources"),
+        F("decision_makers", "Decision makers", "longtext", "Who will be involved in making the decision?"),
+        F("start_by", "Needs to start by", "text", "When do they need to start implementing a solution?"),
+        F("meddic_metrics", "MEDDIC: metrics", "longtext", "Meddic Metrics"),
+        F("meddic_buyer", "MEDDIC: economic buyer", "longtext", "Meddic Economic Buyer"),
+        F("meddic_criteria", "MEDDIC: decision criteria", "longtext", "Meddic Decision Criteria", "Decision Criteria"),
+        F("meddic_process", "MEDDIC: decision process", "longtext", "Meddic Decision Process"),
+        F("meddic_pain", "MEDDIC: pain", "longtext", "Meddic Identify Pain", "Need"),
+        F("meddic_champion", "MEDDIC: champion", "longtext", "Meddic Champion"),
+        F("meddic_details", "MEDDIC: details", "longtext", "Meddic Details"),
+        F("contract_status", "Contract status", "text", "Contract Status"),
+        F("next_renewal", "Next renewal", "date", "Next Renewal"),
+        F("record_source", "Record source", "text", "RecordSource", "Record source"),
+    ],
+    "company": [
+        F("external_id", "Digiprise company ID", "text", "Company ID", "Record ID", "hs_object_id", "companyId", "id"),
+        F("name", "Company name", "text", "Company name", "Company Name", "name", critical=True),
+        F("domain_raw", "Domain", "text", "Company domain name", "Domain", "domain", critical=True),
+        F("website", "Website", "text", "Website URL", "website"),
+        F("owner_raw", "Company owner", "text", "Company owner", "hubspot_owner_id", "owner", critical=True),
+        F("lifecycle_stage", "Lifecycle stage", "text", "Lifecycle Stage", "lifecyclestage"),
+        F("type", "Type", "text", "Type", "type"),
+        F("lead_status", "Lead status", "text", "Lead Status", "hs_lead_status"),
+        F("industry", "Industry", "text", "Industry", "industry", critical=True),
+        F("country_raw", "Country", "text", "Country/Region", "Country", "country", critical=True),
+        F("city", "City", "text", "City", "city"),
+        F("postal_code", "Postal code", "text", "Postal Code", "zip"),
+        F("time_zone", "Time zone", "text", "Time Zone"),
+        F("phone", "Phone", "text", "Phone Number", "phone"),
+        F("employees", "Employees", "number", "Employees", "numberofemployees", critical=True),
+        F("revenue_musd", "Annual revenue ($M)", "number", "Annual Revenue", "annualrevenue", critical=True),
+        F("total_revenue", "Total revenue", "money", "Total Revenue", "total_revenue"),
+        F("closed_won_amount", "Closed-won amount", "money", "closedwonamount"),
+        F("deal_count_source", "Deals (in Digiprise)", "number", "associateddeals", "num_associated_deals"),
+        F("open_deals_source", "Open deals (in Digiprise)", "number", "open_deals"),
+        F("contact_count_source", "Contacts (in Digiprise)", "number", "associatedcontacts", "num_associated_contacts"),
+        F("buying_role_contacts", "Contacts with a buying role", "number", "buyingrolecontacts"),
+        F("created_date", "Created", "date", "Create Date", "createdate"),
+        F("last_modified", "Last modified", "date", "lastmodifieddate", "hs_lastmodifieddate"),
+        F("last_activity", "Last activity", "date", "Last Activity Date", "notes_last_updated"),
+        F("last_meeting", "Last meeting", "date", "lastmeetingdate"),
+        F("next_activity", "Next activity", "date", "Next Activity Date"),
+        F("next_renewal", "Next renewal", "date", "Next Renewal Date"),
+        F("last_website_visit", "Last website visit", "date", "Last Website Visit"),
+        F("linkedin", "LinkedIn", "text", "LinkedIn Page", "linkedin_company_page"),
+        F("description", "Description", "longtext", "Description", "description"),
+        F("named_account", "Named account", "text", "Is Named Account?"),
+        F("health_status", "Health", "text", "Health Status"),
+        F("health_notes", "Health notes", "longtext", "Health Notes"),
+        F("license_type", "Licence type", "text", "License Type"),
+        F("solixcom_traffic", "solix.com traffic", "text", "Solixcom Traffic"),
+        F("territory_raw", "Sales territory", "text", "SalesTerritory", "territoryowner"),
+        F("record_source", "Record source", "text", "recordsource"),
+    ],
+    "contact": [
+        F("external_id", "Digiprise contact ID", "text", "Contact ID", "Record ID", "hs_object_id", "vid", "id"),
+        F("name", "Name", "text", "Name", "name", critical=True),
+        F("first_name", "First name", "text", "FIRST_NAME", "First Name", "firstname"),
+        F("middle_name", "Middle name", "text", "MIDDLE_NAME"),
+        F("last_name", "Last name", "text", "Last Name", "lastname"),
+        F("email_raw", "Email", "text", "Email", "email", "Email (Normalized)", critical=True),
+        F("phone", "Phone", "text", "Phone Number", "phone", "phone1"),
+        F("mobile", "Mobile", "text", "Mobile Phone Number", "mobilephone"),
+        F("title", "Job title", "text", "Job title", "Job Title", "jobtitle", critical=True),
+        F("company_name", "Company", "text", "Company name", "Company (raw)", "company", critical=True),
+        F("company_domain_raw", "Company domain", "text", "company_domain", "hs_email_domain"),
+        F("owner_raw", "Contact owner", "text", "Contact owner", "hubspot_owner_id", "owner", critical=True),
+        F("company_owner_raw", "Company owner", "text", "company_owner"),
+        F("lifecycle_stage", "Lifecycle stage", "text", "Lifecycle Stage", "lifecyclestage"),
+        F("lead_status", "Lead status", "text", "Lead Status", "hs_lead_status"),
+        F("mql_status", "MQL status", "text", "MQL Status"),
+        F("mql_source", "MQL source", "text", "MQL Source"),
+        F("customer_status", "Customer status", "text", "customerstatus"),
+        F("country_raw", "Country", "text", "Country", "country", "company_hq_country", critical=True),
+        F("state", "State", "text", "state", "company_hq_state"),
+        F("city", "City", "text", "City", "city"),
+        F("zip", "Postal code", "text", "zip"),
+        F("region_raw", "Region", "text", "Region"),
+        F("linkedin", "LinkedIn", "text", "Linked URL", "linkedin_url", "hs_linkedin_url"),
+        F("company_linkedin", "Company LinkedIn", "text", "company_linkedin_url"),
+        F("industry", "Industry", "text", "industry"),
+        F("company_revenue", "Company revenue", "text", "revenue_company", "Company Revenue"),
+        F("company_hq", "Company HQ", "text", "company_hq"),
+        F("record_source", "Record source", "text", "Record source", "Data Source"),
+        F("lead_source", "Lead source", "text", "LEAD_SOURCE", "Latest Traffic Source"),
+        F("created_date", "Created", "date", "Create Date", "createdate"),
+        F("last_activity", "Last activity", "date", "Last Activity Date", "notes_last_updated"),
+        F("last_engagement", "Last engagement", "date", "Last Engagement Date"),
+        F("last_email", "Last email sent", "date", "hs_email_last_send_date", "lastemaildate"),
+        F("last_meeting", "Last meeting", "date", "lastmeetingdate"),
+        F("lead_score", "Lead score", "number", "Combined Lead Score", "lead_score"),
+        F("fit_score", "Fit score", "number", "Fit score"),
+        F("engagement_score", "Engagement score", "number", "Engagement score"),
+        F("deal_count_source", "Deals (in Digiprise)", "number", "associateddeals"),
+        F("company_open_opportunities", "Open opportunities at company", "number", "company_open_opportunities"),
+        F("intent_triggers", "Intent triggers", "text", "All Intent Triggers"),
+        F("intent_sources", "Intent sources", "text", "All Intent Sources"),
+        F("in_sequence", "In a sequence", "text", "Currently in Sequence"),
+        F("bounce_reason", "Hard bounce reason", "text", "Email hard bounce reason"),
+        F("deleted_flag", "Deleted in Digiprise", "text", "IS_DELETED"),
+        F("message", "Last message", "longtext", "Chat_Message"),
+    ],
+}
+
+FIELD_INDEX: Dict[str, Dict[str, dict]] = {obj: {f["key"]: f for f in fields} for obj, fields in FIELDS.items()}
+
+
+def norm_header(h: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (h or "").lower().replace("﻿", ""))
+
+
+def build_mapping(obj: str, headers: Iterable[str], overrides: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """source header -> MarkHub field. Saved overrides win; then the first alias that matches each field.
+    An override's value "" means "ignore this column"."""
+    overrides = {norm_header(k): v for k, v in (overrides or {}).items()}
+    taken: Dict[str, str] = {}
+    out: Dict[str, str] = {}
+    headers = list(headers)
+    for h in headers:
+        o = overrides.get(norm_header(h))
+        if o is not None:
+            if o and o in FIELD_INDEX[obj] and o not in taken:
+                out[h], taken[o] = o, h
+            elif o == "":
+                out[h] = ""
+    by_norm = {norm_header(h): h for h in headers if h not in out}
+    for f in FIELDS[obj]:
+        if f["key"] in taken:
+            continue
+        for a in f["aliases"]:
+            h = by_norm.get(norm_header(a))
+            if h is not None and h not in out:
+                out[h], taken[f["key"]] = f["key"], h
+                break
+    return out
+
+
+def detect_object(headers: Iterable[str]) -> Tuple[Optional[str], Dict[str, int]]:
+    """Which object a file holds, from its headers: the one with the most recognised *distinctive* columns."""
+    hs = {norm_header(h) for h in headers}
+    tells = {
+        "deal": ["dealname", "dealstage", "totalamount", "closedate", "dealowner", "pipeline", "dealprobability", "producs", "products"],
+        "company": ["companyname", "companydomainname", "companyowner", "employees", "annualrevenue", "associatedcontacts", "openDeals".lower()],
+        "contact": ["contactid", "email", "jobtitle", "contactowner", "firstname", "mqlstatus", "leadstatus"],
+    }
+    score = {o: sum(1 for t in ts if t in hs) for o, ts in tells.items()}
+    best = max(score, key=score.get)
+    return (best if score[best] >= 2 else None), score
+
+
+# --- Value readers -------------------------------------------------------------------------------------------------
+
+def blank(v) -> bool:
+    return v is None or (isinstance(v, str) and v.strip().lower() in EMPTY)
+
+
+def text(v, limit: int = 300) -> Optional[str]:
+    if blank(v):
+        return None
+    s = re.sub(r"\s+", " ", str(v)).strip()
+    return s[:limit] or None
+
+
+def longtext(v, limit: int = 4000) -> Optional[str]:
+    if blank(v):
+        return None
+    s = str(v).replace("\r\n", "\n").strip()
+    return s[:limit] or None
+
+
+def money(v) -> Optional[float]:
+    """'$300,000' -> 300000.0; '(1,200)' -> -1200.0; '' -> None (not recorded, never 0)."""
+    if isinstance(v, (int, float)):
+        return float(v)
+    if blank(v):
+        return None
+    s = str(v).strip()
+    neg = s.startswith("(") and s.endswith(")") or s.startswith("-")
+    s = re.sub(r"[^0-9.]", "", s)
+    if not s or s.count(".") > 1:
+        return None
+    try:
+        n = float(s)
+    except ValueError:
+        return None
+    return -n if neg else n
+
+
+def number(v) -> Optional[float]:
+    if isinstance(v, (int, float)):
+        return float(v)
+    if blank(v):
+        return None
+    s = re.sub(r"[,\s%$]", "", str(v))
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+_DATE_FORMATS = ("%b %d, %Y", "%b %d, %Y %I:%M %p", "%B %d, %Y", "%Y-%m-%d", "%Y-%m-%dT%H:%M:%S", "%m/%d/%Y", "%m/%d/%Y %H:%M",
+                 "%d/%m/%Y", "%d-%b-%Y", "%Y/%m/%d", "%d %b %Y")
+
+
+def parse_date(v) -> Optional[str]:
+    """Any date Digiprise writes ('Oct 30, 2026', 'Dec 14, 2026 5:03 PM', ISO, epoch ms) -> 'YYYY-MM-DD'."""
+    if blank(v):
+        return None
+    if isinstance(v, (int, float)) or (isinstance(v, str) and re.fullmatch(r"\d{12,13}", v.strip())):
+        try:
+            return datetime.utcfromtimestamp(int(v) / 1000).date().isoformat()
+        except (ValueError, OSError, OverflowError):
+            return None
+    s = re.sub(r"\s+", " ", str(v)).strip()
+    iso = re.match(r"(\d{4})-(\d{2})-(\d{2})", s)
+    if iso:
+        try:
+            return date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3))).isoformat()
+        except ValueError:
+            return None
+    for fmt in _DATE_FORMATS:
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return None
+
+
+def duration_days(v) -> Optional[float]:
+    """'189:16:45' (days:hours:minutes) -> 189.7."""
+    if blank(v):
+        return None
+    m = re.fullmatch(r"\s*(\d+):(\d+):(\d+)\s*", str(v))
+    if m:
+        return round(int(m.group(1)) + int(m.group(2)) / 24 + int(m.group(3)) / 1440, 1)
+    return number(v)
+
+
+def name_key(s: Optional[str]) -> str:
+    t = unicodedata.normalize("NFKD", s or "")
+    t = "".join(ch for ch in t if not unicodedata.combining(ch)).lower()
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", t)).strip()
+
+
+_LEGAL = re.compile(r"\b(inc|incorporated|llc|l l c|ltd|limited|corp|corporation|co|plc|gmbh|ag|sa|s a|bv|b v|nv|pvt|private|pty|lp|llp|"
+                    r"the|company|holdings?|group)\b")
+
+
+def company_key(name: Optional[str]) -> str:
+    """'The Raley's Companies, Inc.' and "raleys" -> one key, for matching deals to companies by name."""
+    k = name_key((name or "").replace("&", " and ").replace("'", ""))
+    k = re.sub(r"\band\b", " ", k)
+    k = _LEGAL.sub(" ", k)
+    return re.sub(r"\s+", " ", k).strip()
+
+
+def domain_of(value: Optional[str]) -> Optional[str]:
+    if blank(value):
+        return None
+    v = str(value).strip().lower()
+    v = v.split("@")[-1]
+    v = re.sub(r"^[a-z]+://", "", v).split("/")[0].split(":")[0].split("?")[0]
+    v = re.sub(r"^www\d?\.", "", v)
+    if not v or "." not in v or " " in v:
+        return None
+    parts = v.split(".")
+    two_level = {"co.uk", "com.au", "co.in", "co.jp", "com.br", "com.sg", "co.nz", "org.uk", "ac.uk", "gov.uk", "com.mx", "co.za", "com.sa",
+                 "co.zw", "org.zw", "com.ng", "com.my", "co.id", "com.tr", "com.cn", "com.hk", "co.kr", "gov.in", "nic.in", "org.in", "ac.in"}
+    if len(parts) >= 3 and ".".join(parts[-2:]) in two_level:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
+
+
+def email(v) -> Optional[str]:
+    if blank(v):
+        return None
+    s = str(v).strip().lower()
+    return s if re.fullmatch(r"[^@\s,;]+@[^@\s,;]+\.[a-z]{2,}", s) else None
+
+
+COUNTRY_FIX = {"usa": "United States", "us": "United States", "u s": "United States", "united states of america": "United States",
+               "america": "United States", "uk": "United Kingdom", "united kingdom uk": "United Kingdom", "great britain": "United Kingdom",
+               "england": "United Kingdom", "uae": "United Arab Emirates", "ksa": "Saudi Arabia", "czech republic": "Czechia",
+               "republic of korea": "South Korea", "korea republic of": "South Korea"}
+# Rollup values that are a region, not a country.
+NOT_COUNTRIES = {"americas", "emea", "europe", "apac", "apj", "row", "rest of world", "global", "latam", "mea"}
+
+
+def country(v) -> Optional[str]:
+    s = text(v, 80)
+    if not s:
+        return None
+    k = name_key(s)
+    if k in NOT_COUNTRIES:
+        return None
+    return COUNTRY_FIX.get(k) or " ".join(w if w.isupper() and len(w) <= 3 else w.capitalize() for w in s.split())
+
+
+# --- Regions -------------------------------------------------------------------------------------------------------
+
+REGIONS = ["North America", "Europe", "Middle East & Africa", "Asia Pacific", "Latin America", "Rest of World (Pharma)", "Not recorded"]
+REGION_FIX = {
+    "north america": "North America", "east us": "North America", "west us": "North America", "canada": "North America", "us": "North America",
+    "usa": "North America", "na": "North America", "nam": "North America", "nam west": "North America", "nam east": "North America",
+    "americas": "North America", "united states": "North America",
+    "europe": "Europe", "emea": "Europe", "uk": "Europe", "europe uk": "Europe", "europe and uk": "Europe",
+    "middle east": "Middle East & Africa", "middle east africa": "Middle East & Africa", "middle east and africa": "Middle East & Africa",
+    "mea": "Middle East & Africa", "africa": "Middle East & Africa",
+    "asia pacific": "Asia Pacific", "apj": "Asia Pacific", "apac": "Asia Pacific", "australia": "Asia Pacific", "oceania": "Asia Pacific",
+    "south central asia": "Asia Pacific", "south and central asia": "Asia Pacific", "india": "Asia Pacific",
+    "latin america": "Latin America", "latam": "Latin America",
+    "row pharma": "Rest of World (Pharma)", "row": "Rest of World (Pharma)", "rest of world": "Rest of World (Pharma)",
+}
+_COUNTRY_REGION = {
+    "North America": {"United States", "Canada", "Puerto Rico", "Bermuda"},
+    "Latin America": {"Mexico", "Brazil", "Argentina", "Chile", "Colombia", "Peru", "Costa Rica", "Panama", "Uruguay", "Ecuador", "Venezuela"},
+    "Middle East & Africa": {"United Arab Emirates", "Saudi Arabia", "Bahrain", "Qatar", "Kuwait", "Oman", "Israel", "Egypt", "Nigeria", "South Africa",
+                             "Kenya", "Ethiopia", "Turkey", "Jordan", "Morocco", "Ghana", "Zimbabwe", "Lebanon"},
+    "Asia Pacific": {"India", "Australia", "New Zealand", "Singapore", "Malaysia", "Indonesia", "Thailand", "Philippines", "Japan", "China",
+                     "Hong Kong", "South Korea", "Taiwan", "Vietnam", "Sri Lanka", "Bangladesh", "Pakistan"},
+}
+
+
+def region(raw: Optional[str], country_name: Optional[str] = None) -> str:
+    k = name_key(raw)
+    if k in REGION_FIX:
+        return REGION_FIX[k]
+    if country_name:
+        for r, cs in _COUNTRY_REGION.items():
+            if country_name in cs:
+                return r
+        return "Europe"
+    return "Not recorded"
+
+
+# --- Stages --------------------------------------------------------------------------------------------------------
+# order: how far along a deal is (so a move can be called forward or back). group: open / won / lost / no_opp.
+# probability: used only when the deal carries none of its own.
+
+STAGES: List[dict] = [
+    {"key": "not_initiated", "label": "Not initiated", "group": "open", "order": 1, "probability": 0.05, "phase": "Early", "raw": ["not initiated"]},
+    {"key": "appointment", "label": "Appointment scheduled", "group": "open", "order": 2, "probability": 0.1, "phase": "Early", "raw": ["appointment scheduled"]},
+    {"key": "qualified", "label": "Qualified", "group": "open", "order": 3, "probability": 0.2, "phase": "Early", "raw": ["qualified", "moved to sales pipeline"]},
+    {"key": "presentation", "label": "Presentation / demo", "group": "open", "order": 4, "probability": 0.3, "phase": "Evaluation",
+     "raw": ["presentation scheduled", "demo session completed", "enablement session completed", "value defined"]},
+    {"key": "technical_evaluation", "label": "Technical evaluation", "group": "open", "order": 5, "probability": 0.5, "phase": "Evaluation",
+     "raw": ["technical evaluation", "decision maker bought in"]},
+    {"key": "poc", "label": "Proof of concept", "group": "open", "order": 5.5, "probability": 0.5, "phase": "Evaluation", "raw": ["poc", "proof of concept"]},
+    {"key": "pricing", "label": "Pricing negotiation", "group": "open", "order": 6, "probability": 0.75, "phase": "Negotiation",
+     "raw": ["pricing negotiation", "pricing negotiations", "internal planning completed"]},
+    {"key": "contract", "label": "Contract / agreement", "group": "open", "order": 7, "probability": 0.9, "phase": "Negotiation",
+     "raw": ["contract agreement", "contract", "project plan created"]},
+    {"key": "stalled", "label": "Stalled / at risk", "group": "open", "order": 2.5, "probability": 0.1, "phase": "Stalled", "raw": ["stalled at risk", "stalled"]},
+    {"key": "won", "label": "Closed won", "group": "won", "order": 10, "probability": 1.0, "phase": "Won", "raw": ["closed won", "won"]},
+    {"key": "lost", "label": "Closed lost", "group": "lost", "order": 0, "probability": 0.0, "phase": "Lost", "raw": ["closed lost", "lost"]},
+    {"key": "no_opp", "label": "Closed – no opportunity", "group": "no_opp", "order": 0, "probability": 0.0, "phase": "No opportunity",
+     "raw": ["closed no opp", "closed no opportunity", "no opp"]},
+    {"key": "unknown", "label": "Stage not recorded", "group": "review", "order": 0.5, "probability": 0.05, "phase": "Early", "raw": []},
+]
+STAGE_BY_KEY = {s["key"]: s for s in STAGES}
+_STAGE_RAW = {r: s for s in STAGES for r in s["raw"]}
+STAGE_GROUP_LABELS = {"open": "Open", "won": "Won", "lost": "Lost", "no_opp": "Closed – no opportunity", "review": "Needs review"}
+
+
+def stage_of(raw: Optional[str]) -> dict:
+    k = name_key(re.sub(r"\(.*?\)", "", raw or ""))
+    if not k:
+        return STAGE_BY_KEY["unknown"]
+    if k in _STAGE_RAW:
+        return _STAGE_RAW[k]
+    if "won" in k:
+        return STAGE_BY_KEY["won"]
+    if "lost" in k:
+        return STAGE_BY_KEY["lost"]
+    if "no opp" in k:
+        return STAGE_BY_KEY["no_opp"]
+    # An open stage Digiprise added later: kept, early in the funnel, under its own name.
+    return {"key": "other:" + k.replace(" ", "_"), "label": text(raw, 60), "group": "open", "order": 3, "probability": 0.2, "phase": "Early", "raw": [k]}
+
+
+# --- Products ------------------------------------------------------------------------------------------------------
+
+PRODUCT_FAMILIES = {
+    "Archiving": ["enterprise archiving", "active archiving", "oebs active archiving", "sap active archiving", "email archiving", "file archiving",
+                  "database archiving", "oebs data access pack", "oebs modules"],
+    "Application retirement": ["application retirement", "application retirement on demand"],
+    "Enterprise AI": ["enterprise ai", "eai pharma", "dataask", "datasense"],
+    "Data management": ["masking", "test data management", "data lake", "cdp other", "cdp data discovery", "connectors", "federated governance",
+                        "enterprise content services", "common data platform", "data governance"],
+    "Services": ["services", "training", "cdp ps services", "managed services", "solix academy", "professional services"],
+    "Emagia": ["emagia"],
+    "Add-ons": ["add on entitlements"],
+}
+_FAMILY = {p: fam for fam, ps in PRODUCT_FAMILIES.items() for p in ps}
+
+
+def products(raw: Optional[str]) -> List[str]:
+    if blank(raw):
+        return []
+    out = []
+    for part in re.split(r"[;|\n]", str(raw)):
+        p = text(part, 80)
+        if p and name_key(p) not in EMPTY:
+            p = re.sub(r"\(Kowledgebase\)", "(Knowledgebase)", p)
+            out.append(p)
+    return list(dict.fromkeys(out))
+
+
+def product_family(product: str) -> str:
+    k = name_key(re.sub(r"\(.*?\)", "", product))
+    k = re.sub(r"^solix\s+", "", k)
+    if k in _FAMILY:
+        return _FAMILY[k]
+    for key, fam in sorted(_FAMILY.items(), key=lambda kv: -len(kv[0])):  # longest name first: "oebs active archiving" before "active archiving"
+        if k.startswith(key) or f" {key}" in f" {k}":
+            return fam
+    if re.search(r"\beai\b", k):
+        return "Enterprise AI"
+    return "Other"
+
+
+# --- Deal type and source ------------------------------------------------------------------------------------------
+
+DEAL_TYPES = ["New business", "Upsell / cross-sell", "Renewal", "Services", "Other", "Not recorded"]
+
+
+def deal_type(raw: Optional[str]) -> str:
+    k = name_key(raw)
+    if not k:
+        return "Not recorded"
+    if "renew" in k:
+        return "Renewal"
+    if "upsell" in k or "cross sell" in k or "new opp" in k:
+        return "Upsell / cross-sell"
+    if "net new" in k or k in ("new business", "newbusiness", "direct"):
+        return "New business"
+    if "services" in k or k in ("ps billing", "css services"):
+        return "Services"
+    return "Other"
+
+
+def deal_source(raw: Optional[str]) -> str:
+    k = name_key(raw)
+    if not k:
+        return "Not recorded"
+    if k.startswith("partner"):
+        return "Partner"
+    for label in ("Sales", "Marketing", "Organic", "Renewal", "BDR"):
+        if k == label.lower():
+            return label
+    if "jessica" in k or "web" in k or "form" in k:
+        return "Marketing"
+    return "Other"
+
+
+# --- Owners --------------------------------------------------------------------------------------------------------
+# Digiprise owner names, as typed over the years, to the name MarkHub's sales team uses (radar_model.ROSTER). An owner
+# can add more in Settings > CRM > Matching. Deactivated users keep their deals under their own name, marked former.
+
+OWNER_ALIASES = {
+    "stephen deas iv": "Bo Deas", "stephen deas": "Bo Deas", "steven morris": "Steve Morris", "steve morris": "Steve Morris",
+    "matthew tobin": "Matt Tobin", "matt tobin": "Matt Tobin", "anil kumar": "Anil Kumar Ramiah", "wisnu pranjaya": "Wisnu Pranajaya",
+    "annsophie p": "Ann-Sophie Pauli", "matt long": "Matt Long", "samit mandal": "Samit Mandal", "hameed hemmat": "Hameed Hemmat",
+    "keith lee": "Keith Lee", "alan schneider": "Alan Schneider", "russ puryear": "Russ Puryear",
+}
+
+
+def owner_name(raw: Optional[str], aliases: Optional[Dict[str, str]] = None) -> Tuple[Optional[str], bool]:
+    """'hameed hemmat' -> ('Hameed Hemmat', active); 'Ray Makela (Deactivated User)' -> ('Ray Makela', False)."""
+    s = text(raw, 120)
+    if not s or s.lower() in ("unassigned", "no owner"):
+        return None, True
+    deactivated = bool(re.search(r"deactivated", s, re.I))
+    s = re.sub(r"\(?\s*deactivated user\s*\)?", "", s, flags=re.I).strip(" -")
+    k = name_key(s)
+    al = {**OWNER_ALIASES, **{name_key(a): b for a, b in (aliases or {}).items()}}
+    if k in al:
+        return al[k], not deactivated
+    if s.islower() or s.isupper():
+        s = " ".join(w.upper() if re.fullmatch(r"[ivx]+", w.lower()) and len(w) <= 3 else w.capitalize() for w in s.split())
+    return s, not deactivated
+
+
+# --- Records -------------------------------------------------------------------------------------------------------
+
+def _read(field: dict, v):
+    t = field["type"]
+    if t == "money":
+        return money(v)
+    if t == "number":
+        return number(v)
+    if t == "date":
+        return parse_date(v)
+    if t == "longtext":
+        return longtext(v)
+    return text(v)
+
+
+def read_row(obj: str, row: dict, mapping: Dict[str, str], keep_extra: int = 40) -> Tuple[dict, dict]:
+    """(MarkHub fields, other non-empty source columns) for one source row."""
+    out: dict = {}
+    extra: dict = {}
+    idx = FIELD_INDEX[obj]
+    for h, v in row.items():
+        if h is None:
+            continue
+        key = mapping.get(h)
+        if key:
+            if key in out and out[key] is not None:
+                continue
+            out[key] = _read(idx[key], v)
+        elif key is None and not blank(v) and len(extra) < keep_extra:
+            extra[re.sub(r"[.$]", "_", str(h).strip())[:80]] = str(v).strip()[:500]
+    return out, extra
+
+
+def fingerprint(*parts) -> str:
+    return hashlib.sha1("|".join(str(p or "") for p in parts).encode()).hexdigest()[:20]
+
+
+def deal_match_key(d: dict) -> str:
+    """Deal exports carry no ID: name + company + created date identify a deal across exports. An API deal is matched
+    once on this key and then keeps its Digiprise ID."""
+    return fingerprint(name_key(d.get("name")), company_key(d.get("company_name")), d.get("created_date"))
+
+
+def _quality(rec: dict, obj: str) -> Tuple[List[str], str]:
+    gaps = [f["label"] for f in FIELDS[obj] if f["critical"] and rec.get(f["key"]) in (None, "", [])]
+    crit = sum(1 for f in FIELDS[obj] if f["critical"])
+    share = 1 - len(gaps) / max(crit, 1)
+    return gaps, ("complete" if not gaps else "partial" if share >= 0.6 else "sparse")
+
+
+def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[Dict[str, str]] = None) -> dict:
+    """One Digiprise deal, cleaned: stage, money, dates, owner, products, region, type, plus its gaps and warnings."""
+    today = today or date.today().isoformat()
+    d = dict(raw)
+    st = stage_of(d.get("stage_raw"))
+    d.update({"stage": st["key"], "stage_label": st["label"], "stage_group": st["group"], "stage_order": st["order"], "phase": st["phase"]})
+    d["owner"], d["owner_active"] = owner_name(d.get("owner_raw"), aliases)
+    d["account_owner"], _ = owner_name(d.get("account_owner_raw"), aliases)
+    cur = (text(d.get("currency"), 8) or "").upper() or None
+    amount, warnings = d.get("amount_raw"), []
+    if cur and cur != "USD":
+        if d.get("amount_company_currency") is not None:
+            amount = d["amount_company_currency"]
+        else:
+            warnings.append(f"Amount is in {cur} and has no USD value: shown as recorded")
+    d["currency"] = cur or "USD"
+    d["currency_assumed"] = cur is None
+    d["amount"] = amount
+    prob = d.get("probability_raw")
+    d["probability"] = round(prob / 100, 3) if prob is not None and prob > 1 else (prob if prob is not None else st["probability"])
+    if st["group"] == "won":
+        d["probability"] = 1.0
+    elif st["group"] in ("lost", "no_opp"):
+        d["probability"] = 0.0
+    d["weighted_amount"] = round(amount * d["probability"], 2) if amount is not None else None
+    d["products"] = products(d.get("products_raw"))
+    d["product_families"] = sorted({product_family(p) for p in d["products"]}) or []
+    d["deal_type"] = deal_type(d.get("deal_type_raw"))
+    d["source"] = deal_source(d.get("source_raw"))
+    d["country"] = country(d.get("country_raw"))
+    d["region"] = region(d.get("region_raw"), d["country"])
+    d["sub_region"] = text(d.get("region_raw"), 60)
+    d["territory"] = text(d.get("territory_raw"), 60)
+    d["contact_names"] = [n for n in (text(p, 80) for p in re.split(r"[;\n]", d.get("contact_names_raw") or "")) if n and name_key(n)]
+    d["contact_emails"] = [e for e in (email(p) for p in re.split(r"[;,\s]", d.get("contact_emails_raw") or "")) if e]
+    # Days in the current stage, from the date the deal entered it. Digiprise's own "time in current stage" counter
+    # is unreliable in old exports (values past 13,000 days), so it is only used when no entry date exists.
+    if d.get("entered_stage_date") and st["group"] == "open":
+        d["days_in_stage"] = max(0, (date.fromisoformat(today) - date.fromisoformat(d["entered_stage_date"])).days)
+    else:
+        raw_days = duration_days(d.get("time_in_stage_raw"))
+        age = (date.fromisoformat(today) - date.fromisoformat(d["created_date"])).days if d.get("created_date") else None
+        d["days_in_stage"] = raw_days if raw_days is not None and (age is None or raw_days <= age + 1) and st["group"] == "open" else None
+    d["company_key"] = company_key(d.get("company_name"))
+    # When the deal closed: its close date first. The "date entered won/lost" fields are not safe on their own: Digiprise
+    # stamped the migration day (27 Mar 2025) on deals that closed years earlier. A close date in the future on a
+    # closed deal falls back to the stage date, else today.
+    closed_on = None
+    if st["group"] in ("won", "lost", "no_opp"):
+        stage_day = d.get({"won": "won_date", "lost": "lost_date", "no_opp": "no_opp_date"}[st["group"]]) or d.get("entered_stage_date")
+        closed_on = d.get("close_date") if st["group"] != "no_opp" else (d.get("close_date") or stage_day)
+        if st["group"] == "no_opp" and stage_day and d.get("close_date") and stage_day < d["close_date"]:
+            closed_on = stage_day
+        if not closed_on or closed_on > today:
+            if closed_on:
+                warnings.append("Closed deal has a close date in the future")
+            closed_on = stage_day if stage_day and stage_day <= today else today
+    d["closed_on"] = closed_on
+    if d.get("days_to_close_raw") is not None and st["group"] == "won":
+        d["days_to_close"] = d["days_to_close_raw"]
+    elif closed_on and d.get("created_date"):
+        d["days_to_close"] = max(0, (date.fromisoformat(closed_on) - date.fromisoformat(d["created_date"])).days)
+    else:
+        d["days_to_close"] = None
+    gaps, quality = _quality(d, "deal")
+    if d["deal_type"] == "Not recorded" and "Deal type" not in gaps:
+        gaps.append("Deal type")
+    if d["region"] == "Not recorded" and "Region" not in gaps:
+        gaps.append("Region")
+    d["gaps"], d["quality"] = gaps, quality
+    d["legacy"] = bool(d.get("created_date") and d["created_date"] < LEGACY_BEFORE)
+    cd = d.get("close_date")
+    if cd and cd > "2035-12-31":
+        warnings.append(f"Close date {cd} looks like a placeholder")
+    if st["group"] == "won" and amount in (None, 0):
+        warnings.append("Won with no amount recorded")
+    if st["group"] == "open" and cd and cd < today:
+        warnings.append("Close date has passed but the deal is still open")
+        d["overdue"] = True
+    else:
+        d["overdue"] = False
+    if st["group"] == "open" and d["days_in_stage"] and d["days_in_stage"] > 120:
+        warnings.append(f"In {st['label']} for {int(d['days_in_stage'])} days")
+    if d["owner"] and not d["owner_active"]:
+        warnings.append(f"Owner {d['owner']} is no longer active")
+    if not d.get("created_date"):
+        warnings.append("No created date: shown in totals, left out of trends")
+    if st["group"] == "review":
+        warnings.append("No stage: left out of pipeline and won totals until a stage is set")
+    if amount and amount >= LARGE_AMOUNT:
+        warnings.append("Unusually large amount: please check")
+    d["warnings"] = warnings
+    d["stalled"] = st["key"] == "stalled" or bool(st["group"] == "open" and d["days_in_stage"] and d["days_in_stage"] > 120)
+    for k in ("amount_raw", "probability_raw", "contact_names_raw", "contact_emails_raw", "time_in_stage_raw", "days_to_close_raw", "products_raw"):
+        d.pop(k, None)
+    return d
+
+
+def normalise_company(raw: dict, *, aliases: Optional[Dict[str, str]] = None, **_) -> dict:
+    c = dict(raw)
+    c["domain"] = domain_of(c.pop("domain_raw", None)) or domain_of(c.get("website"))
+    c["key"] = company_key(c.get("name"))
+    c["owner"], c["owner_active"] = owner_name(c.pop("owner_raw", None), aliases)
+    c["country"] = country(c.pop("country_raw", None))
+    c["region"] = region(None, c["country"]) if c["country"] else "Not recorded"
+    c["territory"] = text(c.pop("territory_raw", None), 60)
+    if c.get("revenue_musd") is not None and c["revenue_musd"] > 100000:  # a full dollar figure in the $M column
+        c["revenue_musd"] = round(c["revenue_musd"] / 1e6, 2)
+    lc = name_key(c.get("lifecycle_stage"))
+    c["is_customer_source"] = lc == "customer" or name_key(c.get("type")) == "customer"
+    c["gaps"], c["quality"] = _quality({**c, "domain_raw": c.get("domain"), "owner_raw": c.get("owner"), "country_raw": c.get("country")}, "company")
+    c["legacy"] = bool(c.get("created_date") and c["created_date"] < LEGACY_BEFORE)
+    return c
+
+
+def normalise_contact(raw: dict, *, aliases: Optional[Dict[str, str]] = None, **_) -> dict:
+    c = dict(raw)
+    c["email"] = email(c.pop("email_raw", None))
+    c["email_domain"] = domain_of(c["email"]) if c["email"] else None
+    c["company_domain"] = domain_of(c.pop("company_domain_raw", None))
+    c["company_key"] = company_key(c.get("company_name"))
+    if c.get("company_name") and name_key(c["company_name"]) in ("n a", ""):
+        c["company_name"] = None
+    c["owner"], c["owner_active"] = owner_name(c.pop("owner_raw", None), aliases)
+    c["company_owner"], _ = owner_name(c.pop("company_owner_raw", None), aliases)
+    c["country"] = country(c.pop("country_raw", None))
+    c["region"] = region(c.pop("region_raw", None), c["country"])
+    if not c.get("name"):
+        c["name"] = " ".join(p for p in (c.get("first_name"), c.get("last_name")) if p) or None
+    c["deleted"] = name_key(c.pop("deleted_flag", None)) == "true"
+    c["gaps"], c["quality"] = _quality({**c, "email_raw": c.get("email"), "owner_raw": c.get("owner"), "country_raw": c.get("country")}, "contact")
+    c["legacy"] = bool(c.get("created_date") and c["created_date"] < LEGACY_BEFORE)
+    return c
+
+
+NORMALISERS = {"deal": normalise_deal, "company": normalise_company, "contact": normalise_contact}
+
+# Fields whose change between two syncs is a "movement" worth recording on the deal's timeline.
+TRACKED = {"stage": "Stage", "amount": "Amount", "close_date": "Close date", "owner": "Owner", "probability": "Probability",
+           "products": "Products", "deal_type": "Deal type", "forecast_category": "Forecast category", "name": "Deal name"}
+
+
+def diff_deal(old: dict, new: dict) -> List[dict]:
+    """The movements between two versions of a deal, each with a kind the movement report groups by."""
+    out = []
+    for f in TRACKED:
+        a, b = old.get(f), new.get(f)
+        if a == b or (a in (None, [], "") and b in (None, [], "")):
+            continue
+        if f == "probability" and old.get("stage") != new.get("stage"):
+            continue  # follows the stage: the stage move already says it
+        ev = {"field": f, "from": a, "to": b}
+        if f == "stage":
+            og, ng = old.get("stage_group"), new.get("stage_group")
+            if ng == "won":
+                ev["kind"] = "won"
+            elif ng == "lost":
+                ev["kind"] = "lost"
+            elif ng == "no_opp":
+                ev["kind"] = "no_opp"
+            elif og in ("won", "lost", "no_opp") and ng == "open":
+                ev["kind"] = "reopened"
+            else:
+                ev["kind"] = "advanced" if (new.get("stage_order") or 0) > (old.get("stage_order") or 0) else "moved_back"
+            ev["from_label"], ev["to_label"] = old.get("stage_label"), new.get("stage_label")
+        elif f == "amount":
+            if a is None or b is None:
+                ev["kind"] = "amount_set" if a is None else "amount_cleared"
+            else:
+                ev["kind"] = "amount_up" if b > a else "amount_down"
+                ev["delta"] = round(b - a, 2)
+        elif f == "close_date":
+            if a and b:
+                ev["kind"] = "pushed_out" if b > a else "pulled_in"
+                ev["days"] = (date.fromisoformat(b) - date.fromisoformat(a)).days
+            else:
+                ev["kind"] = "close_date_set"
+        elif f == "owner":
+            ev["kind"] = "owner_changed"
+        else:
+            ev["kind"] = f + "_changed"
+        out.append(ev)
+    return out
+
+
+MOVEMENT_LABELS = {
+    "created": "New deal", "won": "Won", "lost": "Lost", "no_opp": "Closed – no opportunity", "reopened": "Reopened", "advanced": "Moved forward",
+    "moved_back": "Moved back", "amount_up": "Amount up", "amount_down": "Amount down", "amount_set": "Amount added", "amount_cleared": "Amount removed",
+    "pushed_out": "Close date pushed out", "pulled_in": "Close date pulled in", "close_date_set": "Close date set", "owner_changed": "Owner changed",
+    "removed": "No longer in Digiprise", "probability_changed": "Probability changed", "products_changed": "Products changed",
+    "deal_type_changed": "Deal type changed", "forecast_category_changed": "Forecast category changed", "name_changed": "Renamed",
+    "note": "Note added", "stage_entered": "Moved to a new stage", "restored": "Back in Digiprise",
+}
+
+
+def quarter_of(d: Optional[str]) -> Optional[str]:
+    if not d:
+        return None
+    return f"{d[:4]}-Q{(int(d[5:7]) - 1) // 3 + 1}"

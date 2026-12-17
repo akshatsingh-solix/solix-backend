@@ -84,6 +84,10 @@ fully with just MongoDB configured.
   office/VPN IP ranges, the visitor network lookup and browsers that sign in to MarkHub, are flagged on every
   visitor, event, lead, form, chat and event registration, and left out of every metric, alert, Radar signal
   and outbound hand-off by default. Method: [`docs/internal-traffic.md`](docs/internal-traffic.md).
+- **CRM** (Admin → CRM): Digiprise deals, companies and contacts, linked to Radar, EchoLocate and leads;
+  deal and revenue movement by product and rep, comparisons and reports. Guide: [`docs/crm.md`](docs/crm.md).
+- **Core controls** (Settings, owner only): integrations, the Digiprise connection, CRM data, access, AI tools,
+  live sending and bulk data stay with the owner (`OWNER_EMAILS`) unless delegated. See [`docs/access-control.md`](docs/access-control.md).
 - Daily job: `.github/workflows/radar-daily.yml` (needs the `MONGO_URL` and
   `DB_NAME` secrets). Full method: [`docs/radar-echolocate.md`](docs/radar-echolocate.md).
 

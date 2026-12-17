@@ -115,6 +115,22 @@ async def readiness() -> dict:
     checks.append(_check("sandbox", "approval", "Human approval", "ok" if settings.get("approval_required", True) else "fail",
                          "every draft needs a named approver" if settings.get("approval_required", True) else "approval is switched off",
                          "Turn approval back on in Outbound → Compliance (spec G6).", "/admin/outbound?tab=compliance"))
+    deals = await _db().crm_deals.count_documents({})
+    last_imp = await _db().crm_imports.find_one({"status": "done"}, {"_id": 0, "finished_at": 1, "object": 1}, sort=[("finished_at", -1)])
+    checks.append(_check("sandbox", "crm_data", "CRM data for exclusions", "ok" if deals else "warn",
+                         f"{deals} Digiprise deals loaded" + (f", last import {str(last_imp.get('finished_at'))[:10]}" if last_imp else "") if deals
+                         else "no Digiprise deals yet: EchoLocate can't hold back open deals and customers it doesn't know",
+                         "Import the Digiprise deal, company and contact exports in Settings → CRM data.", "/admin/settings#crm-data"))
+    try:
+        import crm_sync
+        conn = await crm_sync.connection()
+        last = ((conn.get("state") or {}).get("last_sync") or {})
+        ok_sync = bool(conn.get("enabled") and conn.get("base_url") and last.get("ok"))
+        checks.append(_check("sandbox", "digiprise_sync", "Digiprise live sync", "ok" if ok_sync else "info",
+                             f"last sync {str(last.get('at'))[:16]} UTC" if ok_sync else "not connected yet: the CRM uses the last imported files",
+                             link="/admin/settings#digiprise"))
+    except Exception:
+        pass
     sent = await _db().sends.count_documents({})
     checks.append(_check("sandbox", "journey", "Journey exercised", "ok" if sent else "info",
                          f"{sent} send(s) recorded" if sent else "no send recorded yet: approve one draft and run the sender in dry run to see the whole journey",

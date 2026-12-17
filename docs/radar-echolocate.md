@@ -217,6 +217,16 @@ A line-by-line audit against the engineering spec found these not yet built; the
 | C-18 chatbot disclosure | Sol introduces itself as Solix's AI assistant | `ConciergeWidget.jsx` |
 | Go-live | A readiness checklist (below) | `golive.py` |
 
+### 7e. CRM link (December 2026)
+
+| Spec | What MarkHub does | Code |
+|---|---|---|
+| G1 exclusion from a fresh `active_deals` snapshot | The gate reads the CRM copy: open deal, customer, or a loss inside the cooling-off days blocks outreach | `crm.gate_findings`, `compliance.gate` |
+| Territory routing gated on the DigiPrise workflow | The Digiprise deal owner routes the account when active; otherwise the territory roster | `radar_service` |
+| W8 DigiPrise push / read-back | Push stays one-way through the outbox; the CRM pull and webhook are a separate read path | `ops.digiprise`, `crm_sync.py` |
+
+Full CRM guide: [`crm.md`](crm.md).
+
 ### 7d. Go-live readiness (Journey → Go-live readiness)
 
 `GET /api/admin/pipeline/readiness` checks three lists. **Sandbox** must be clear before testing with
