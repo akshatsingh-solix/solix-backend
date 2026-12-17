@@ -42,7 +42,7 @@ CONTROLS: Dict[str, dict] = {
     "crm_data": {
         "label": "CRM imports and field mapping",
         "covers": "Uploading Digiprise exports, field mapping, owner-name matching, CRM rules for EchoLocate, relinking",
-        "rules": [("*", r"^/api/admin/crm/uploads"), ("PUT", r"^/api/admin/crm/settings"), ("POST", r"^/api/admin/crm/relink")],
+        "rules": [("*", r"^/api/admin/crm/uploads"), ("POST", r"^/api/admin/crm/imports/"), ("PUT", r"^/api/admin/crm/settings"), ("POST", r"^/api/admin/crm/relink")],
     },
     "access": {
         "label": "Users and access",

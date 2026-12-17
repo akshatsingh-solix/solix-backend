@@ -462,6 +462,11 @@ async def background_loop() -> None:
                 await radar_schedule()
             except Exception:  # noqa: BLE001
                 logger.exception("radar schedule check failed")
+        try:  # CRM imports cut short by a restart continue from their checkpoint
+            import crm
+            await crm.resume_imports()
+        except Exception:  # noqa: BLE001
+            logger.exception("CRM import resume failed")
         if n % 5 == 2:
             try:  # Digiprise pull, when the connection is on and its interval has passed (crm_sync.py)
                 import crm_sync

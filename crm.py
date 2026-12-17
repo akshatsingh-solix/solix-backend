@@ -83,7 +83,8 @@ async def ensure_indexes() -> None:
         db.crm_contacts.create_index([("last_activity", -1), ("created_date", -1)]), db.crm_companies.create_index([("open_amount", -1), ("deal_count", -1)]),
         db.crm_companies.create_index([("won_amount", -1), ("deal_count", -1)]),
         db.crm_deal_events.create_index([("deal_id", 1), ("at", -1)]), db.crm_deal_events.create_index([("at", -1), ("kind", 1)]),
-        db.crm_imports.create_index([("created_at", -1)]), db.crm_snapshots.create_index("date", unique=True),
+        db.crm_imports.create_index([("created_at", -1)]), db.crm_imports.create_index("status"),
+        db.crm_upload_parts.create_index([("upload_id", 1), ("offset", 1)], unique=True), db.crm_snapshots.create_index("date", unique=True),
         db.crm_reports.create_index("id", unique=True),
     )
 
@@ -190,7 +191,7 @@ def _keep_local(existing: dict, new: dict) -> dict:
 
 async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source: str, import_id: Optional[str] = None,
                  mapping: Optional[Dict[str, str]] = None, full_list: bool = False, by: str = "system", progress=None,
-                 relink_after: bool = True) -> dict:
+                 relink_after: bool = True, skip_rows: int = 0, start_counts: Optional[dict] = None) -> dict:
     """Upsert source rows (raw column -> value) of one object. Returns counts. Idempotent: the same file twice
     changes nothing the second time."""
     if obj not in cm.OBJECTS:
@@ -200,7 +201,8 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
     aliases = cfg.get("owner_aliases") or {}
     coll = _db()[COLL[obj]]
     today = _today()
-    counts = Counter()
+    counts = Counter(start_counts or {})
+    read = 0  # raw rows read from the start of the file, empty and failed ones included: the checkpoint
     seen_keys: set = set()
     dup_seen: Counter = Counter()
     batch: List[Tuple[dict, dict]] = []
@@ -244,7 +246,10 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                 doc["first_seen_at"] = old.get("first_seen_at") or sync_at
                 changed = any(old.get(k) != doc.get(k) and (old.get(k) or doc.get(k)) for k in doc if k not in ("synced_at", "import_id", "extra"))
                 counts["updated" if changed else "unchanged"] += 1
-                ops_.append(UpdateOne({"id": old["id"]}, {"$set": doc}))
+                if changed or not old.get("in_source", True):
+                    ops_.append(UpdateOne({"id": old["id"]}, {"$set": doc}))
+                else:  # nothing changed: only mark it seen
+                    ops_.append(UpdateOne({"id": old["id"]}, {"$set": {"synced_at": sync_at, "import_id": import_id, "in_source": True}}))
             else:
                 doc["id"] = _id()
                 doc["first_seen_at"] = sync_at
@@ -264,7 +269,13 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
     headers: set = set()
 
     async def consume(row: dict):
-        nonlocal mapping
+        nonlocal mapping, read
+        read += 1
+        if read <= skip_rows:  # done before a restart
+            if read % 2000 == 0:
+                await ops.breathe()
+            return
+        counts["read"] = read
         if not fixed_mapping and not headers.issuperset(row.keys()):
             # API records leave empty fields out, so a later record can bring a field the first one lacked.
             headers.update(row.keys())
@@ -294,7 +305,7 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
         if len(batch) >= BATCH:
             await flush()
             if progress:
-                await progress(dict(counts))
+                await progress(dict(counts), read)
         await ops.breathe()
 
     if hasattr(rows, "__aiter__"):
@@ -368,6 +379,7 @@ async def relink() -> dict:
                                   "first_seen_at": now_iso(), "synced_at": now_iso()})
         if cid != d.get("company_id"):
             deal_ops.append(UpdateOne({"id": d["id"]}, {"$set": {"company_id": cid}}))
+        await ops.breathe()
     if new_companies:
         for c in new_companies:
             await db.crm_companies.update_one({"match_key": c["match_key"]}, {"$setOnInsert": c}, upsert=True)
@@ -435,6 +447,7 @@ async def _link_deal_contacts() -> None:
 async def rollup_companies() -> int:
     """Each company's deal totals: open pipeline, won revenue, last outcome. Written only where they changed."""
     db = _db()
+    import ops
     cfg = await settings()
     agg: Dict[str, dict] = {}
     async for d in db.crm_deals.find({"company_id": {"$ne": None}, "in_source": {"$ne": False}},
@@ -443,6 +456,7 @@ async def rollup_companies() -> int:
         a = agg.setdefault(d["company_id"], {"deal_count": 0, "open_deal_count": 0, "open_amount": 0.0, "won_deal_count": 0, "won_amount": 0.0,
                                              "lost_deal_count": 0, "last_won_on": None, "last_closed_on": None, "last_closed_group": None,
                                              "open_deals": [], "last_deal_on": None, "last_loss_reason": None})
+        await ops.breathe()
         a["deal_count"] += 1
         amt = d.get("amount") or 0
         a["last_deal_on"] = max(filter(None, [a["last_deal_on"], d.get("created_date")]), default=None)
@@ -476,6 +490,7 @@ async def rollup_companies() -> int:
         if len(ops_) >= 1000:
             await db.crm_companies.bulk_write(ops_, ordered=False)
             ops_ = []
+        await ops.breathe()
     if ops_:
         await db.crm_companies.bulk_write(ops_, ordered=False)
     _ = cfg
@@ -1162,48 +1177,212 @@ def preview_file(path: str, obj: Optional[str] = None, overrides: Optional[dict]
         fh.close()
 
 
-async def run_import(import_id: str) -> None:
-    db = _db()
-    job = await db.crm_imports.find_one({"id": import_id}, {"_id": 0})
-    if not job:
+# Imports run one at a time, companies first, then contacts, then deals, so every link resolves. A job writes a
+# heartbeat while it runs and a checkpoint (rows done) after every batch. The uploaded file is also kept in the
+# database (compressed), because the server's disk is wiped on a restart or deploy. A job whose heartbeat stops is
+# picked up again by the ops loop and continues from its checkpoint; linking runs once, after the last file.
+
+RUNNER = uuid.uuid4().hex  # this process
+STALE_SECONDS = 180  # no heartbeat for this long: the process that ran the job is gone
+OBJECT_ORDER = {"company": 0, "contact": 1, "deal": 2}
+ACTIVE = ("queued", "running", "linking")
+_worker: Optional[asyncio.Task] = None
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _stale_iso() -> str:
+    return (datetime.now(timezone.utc) - timedelta(seconds=STALE_SECONDS)).isoformat()
+
+
+async def _save_part(upload_id: str, offset: int, body: bytes) -> None:
+    import zlib
+    from bson.binary import Binary
+    packed = await asyncio.to_thread(zlib.compress, body, 6)
+    await _db().crm_upload_parts.update_one({"upload_id": upload_id, "offset": offset},
+                                            {"$set": {"data": Binary(packed), "length": len(body), "created_at": now_iso()}}, upsert=True)
+
+
+async def _ensure_file(upload_id: str) -> Optional[str]:
+    """The upload on disk, rebuilt from the database copy when a restart wiped the disk. None when neither exists."""
+    import zlib
+    path = _upload_path(upload_id)
+    up = await _db().crm_uploads.find_one({"id": upload_id}, {"_id": 0}) or {}
+    want = up.get("received") or 0
+    if os.path.exists(path) and (not want or os.path.getsize(path) >= want):
+        return path
+    parts = await _db().crm_upload_parts.find({"upload_id": upload_id}, {"_id": 0, "offset": 1, "length": 1}).sort("offset", 1).to_list(None)
+    at = 0
+    for p in parts:
+        if p["offset"] != at:
+            return None
+        at += p["length"]
+    if not parts or (want and at < want):
+        return None
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    tmp = path + ".part"
+    with open(tmp, "wb") as fh:
+        for p in parts:
+            doc = await _db().crm_upload_parts.find_one({"upload_id": upload_id, "offset": p["offset"]}, {"_id": 0, "data": 1})
+            fh.write(await asyncio.to_thread(zlib.decompress, bytes(doc["data"])))
+    os.replace(tmp, path)
+    return path
+
+
+async def _drop_upload(upload_id: str) -> None:
+    if not upload_id:
         return
-    path = _upload_path(job["upload_id"])
-    import ops
-
-    async def progress(counts: dict):
-        await db.crm_imports.update_one({"id": import_id}, {"$set": {"counts": counts, "heartbeat_at": now_iso(), "status": "running"}})
-
+    await _db().crm_upload_parts.delete_many({"upload_id": upload_id})
     try:
-        cfg = await settings()
-        fh, reader = _open_csv(path)
-        mapping = cm.build_mapping(job["object"], [h for h in reader.fieldnames or [] if h], {**(cfg["mapping"].get(job["object"]) or {}),
-                                                                                             **(job.get("mapping") or {})})
-        await db.crm_imports.update_one({"id": import_id}, {"$set": {"status": "running", "started_at": now_iso()}})
-        async with ops.run("crm_import", by=job.get("by") or "system") as r:
-            try:
-                counts = await ingest(job["object"], reader, source="csv", import_id=import_id, mapping=mapping, full_list=bool(job.get("full_list")),
-                                      by=job.get("by") or "system", progress=progress)
-            finally:
-                fh.close()
-            r["counts"] = {k: v for k, v in counts.items() if isinstance(v, (int, float))}
-        await db.crm_imports.update_one({"id": import_id}, {"$set": {"status": "done", "finished_at": now_iso(), "counts": counts}})
+        os.remove(_upload_path(upload_id))
+    except OSError:
+        pass
+
+
+async def _claim(job: dict) -> Optional[dict]:
+    """Take a job for this process. Atomic (a conditional update): two processes never run the same job."""
+    q = {"id": job["id"], "status": job["status"]}
+    if job["status"] != "queued":
+        q["$or"] = [{"runner": RUNNER}, {"heartbeat_at": {"$lt": _stale_iso()}}, {"heartbeat_at": None}]
+    status = "linking" if job["status"] == "linking" else "running"
+    res = await _db().crm_imports.update_one(q, {"$set": {"status": status, "runner": RUNNER, "heartbeat_at": now_iso(), "error": None}})
+    if not res.modified_count:
+        return None
+    return await _db().crm_imports.find_one({"id": job["id"]}, {"_id": 0})
+
+
+async def _waiting() -> List[dict]:
+    """Jobs nobody is running: queued, or cut short (no heartbeat for STALE_SECONDS)."""
+    q = {"$or": [{"status": "queued"},
+                 {"status": {"$in": ["running", "linking"]}, "$or": [{"heartbeat_at": {"$lt": _stale_iso()}}, {"heartbeat_at": None}]}]}
+    jobs = await _db().crm_imports.find(q, {"_id": 0, "mapping": 0}).to_list(200)
+    return sorted(jobs, key=lambda j: (OBJECT_ORDER.get(j.get("object"), 9), j.get("created_at") or ""))
+
+
+async def _beat() -> None:
+    while True:
+        await asyncio.sleep(20)
         try:
-            os.remove(path)
-        except OSError:
-            pass
-    except Exception as exc:
-        logger.exception("CRM import %s failed", import_id)
-        await db.crm_imports.update_one({"id": import_id}, {"$set": {"status": "failed", "finished_at": now_iso(), "error": str(exc)[:500]}})
+            await _db().crm_imports.update_many({"runner": RUNNER, "status": {"$in": ["running", "linking"]}}, {"$set": {"heartbeat_at": now_iso()}})
+        except Exception:  # noqa: BLE001
+            logger.exception("CRM import heartbeat failed")
+
+
+async def _run_rows(job: dict) -> None:
+    db = _db()
+    import_id = job["id"]
+    path = await _ensure_file(job["upload_id"])
+    if not path:
+        await db.crm_imports.update_one({"id": import_id}, {"$set": {
+            "status": "failed", "finished_at": now_iso(),
+            "error": "The file is no longer on the server. Upload it again: rows already imported are kept and only changes are written."}})
+        return
+    # Deals start over (a few thousand rows, and removal needs the whole list); companies and contacts continue.
+    skip = 0 if job["object"] == "deal" else int(job.get("rows_done") or 0)
+    start = {k: v for k, v in (job.get("counts") or {}).items() if isinstance(v, int)} if skip else {}
+
+    async def progress(counts: dict, read: int):
+        cur = await db.crm_imports.find_one_and_update(
+            {"id": import_id}, {"$set": {"counts": counts, "rows_done": read, "heartbeat_at": now_iso()}}, projection={"_id": 0, "status": 1})
+        if (cur or {}).get("status") == "cancelled":
+            raise _Cancelled()
+
+    cfg = await settings()
+    fh, reader = _open_csv(path)
+    try:
+        mapping = cm.build_mapping(job["object"], [h for h in reader.fieldnames or [] if h],
+                                   {**(cfg["mapping"].get(job["object"]) or {}), **(job.get("mapping") or {})})
+        await db.crm_imports.update_one({"id": import_id}, {"$set": {"started_at": job.get("started_at") or now_iso(), "phase": "rows"},
+                                                           "$inc": {"attempts": 1}})
+        if skip:
+            await db.crm_imports.update_one({"id": import_id}, {"$set": {"resumed_at": now_iso(), "resumed_from": skip}})
+        counts = await ingest(job["object"], reader, source="csv", import_id=import_id, mapping=mapping, full_list=bool(job.get("full_list")),
+                              by=job.get("by") or "system", progress=progress, relink_after=False, skip_rows=skip, start_counts=start)
+    finally:
+        fh.close()
+    await db.crm_imports.update_one({"id": import_id, "status": "running"},
+                                    {"$set": {"status": "linking", "phase": "linking", "counts": counts, "rows_done": counts.get("read", 0),
+                                              "rows_finished_at": now_iso(), "heartbeat_at": now_iso()}})
+
+
+async def _run_linking(jobs: List[dict]) -> None:
+    db = _db()
+    ids = [j["id"] for j in jobs]
+    linked = await relink()
+    if any(j.get("object") in ("deal", "links") for j in jobs):
+        await snapshot()
+    for j in jobs:
+        counts = {**(j.get("counts") or {}), **{f"linked_{k}": v for k, v in linked.items()}}
+        await db.crm_imports.update_one({"id": j["id"], "status": "linking"},
+                                        {"$set": {"status": "done", "phase": None, "finished_at": now_iso(), "counts": counts}})
+        await _drop_upload(j["upload_id"])
+    logger.info("CRM imports %s linked", ids)
+
+
+async def work() -> None:
+    """Run every waiting import, then link once."""
+    import ops
+    beat = asyncio.create_task(_beat())
+    try:
+        while True:
+            waiting = await _waiting()
+            rows = [j for j in waiting if j["status"] != "linking"]
+            for j in [j for j in waiting if j["status"] == "linking"]:
+                await _claim(j)
+            if rows:
+                job = await _claim(rows[0])
+                if not job:
+                    continue
+                try:
+                    async with ops.run("crm_import", by=job.get("by") or "system") as r:
+                        await _run_rows(job)
+                        r["object"] = job.get("object")
+                except _Cancelled:
+                    await _drop_upload(job["upload_id"])
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("CRM import %s failed", job["id"])
+                    await _db().crm_imports.update_one({"id": job["id"]}, {"$set": {"status": "failed", "finished_at": now_iso(),
+                                                                                     "error": str(exc)[:500]}})
+                continue
+            mine = await _db().crm_imports.find({"runner": RUNNER, "status": "linking"}, {"_id": 0, "mapping": 0}).to_list(None)
+            if not mine:
+                return
+            try:
+                await _run_linking(mine)
+            except Exception as exc:  # noqa: BLE001  the rows are in; Rebuild links runs linking again
+                logger.exception("CRM linking failed")
+                for j in mine:
+                    await _db().crm_imports.update_one({"id": j["id"]}, {"$set": {
+                        "status": "done", "phase": None, "finished_at": now_iso(),
+                        "warning": "Rows are in, but linking stopped with an error. Use Rebuild links. (" + str(exc)[:200] + ")"}})
+                return
+    finally:
+        beat.cancel()
+
+
+def kick() -> None:
+    """Start the import worker in this process if it isn't running."""
+    global _worker
+    if _worker is None or _worker.done():
+        _worker = asyncio.create_task(work())
+
+
+async def run_import(import_id: Optional[str] = None) -> None:
+    """Run waiting imports now (the job given included) and wait for them."""
+    await work()
 
 
 async def resume_imports() -> None:
-    """An import cut short by a restart starts again (it is idempotent) if its file is still on disk."""
-    stale = (datetime.now(timezone.utc) - timedelta(minutes=10)).isoformat()
-    async for job in _db().crm_imports.find({"status": {"$in": ["queued", "running"]}, "$or": [{"heartbeat_at": {"$lt": stale}}, {"heartbeat_at": None}]}, {"_id": 0}):
-        if os.path.exists(_upload_path(job["upload_id"])):
-            asyncio.create_task(run_import(job["id"]))
-        else:
-            await _db().crm_imports.update_one({"id": job["id"]}, {"$set": {"status": "failed", "error": "The server restarted and the file is gone: upload it again."}})
+    """Called at start-up and by the ops loop: continue imports nobody is running; clear old leftover uploads."""
+    if await _waiting():
+        kick()
+    old = (datetime.now(timezone.utc) - timedelta(days=3)).isoformat()
+    active = {j["upload_id"] async for j in _db().crm_imports.find({"status": {"$in": list(ACTIVE)}}, {"_id": 0, "upload_id": 1})}
+    for uid in await _db().crm_upload_parts.distinct("upload_id", {"created_at": {"$lt": old}}):
+        if uid not in active:
+            await _drop_upload(uid)
 
 
 # --- API -----------------------------------------------------------------------------------------------------------
@@ -1647,6 +1826,7 @@ async def upload_chunk(upload_id: str, request: Request, offset: int = Query(ge=
         raise HTTPException(status_code=413, detail="File too large")
     with open(path, "ab") as fh:
         fh.write(body)
+    await _save_part(upload_id, offset, body)  # survives a restart, which wipes the disk
     await _db().crm_uploads.update_one({"id": upload_id}, {"$set": {"received": have + len(body)}})
     return {"received": have + len(body)}
 
@@ -1669,6 +1849,8 @@ async def preview_upload(upload_id: str, body: PreviewIn):
         overrides = {**(cfg["mapping"].get(res["object"]) or {}), **(body.mapping or {})}
         if overrides:
             res = await asyncio.to_thread(preview_file, path, res["object"], overrides)
+    if res.get("rows"):
+        await _db().crm_uploads.update_one({"id": upload_id}, {"$set": {"rows": res["rows"]}})
     return res
 
 
@@ -1690,24 +1872,67 @@ async def start_import(upload_id: str, body: ImportIn, user: dict = Depends(get_
         mapping = dict(cfg["mapping"])
         mapping[body.object] = {**(mapping.get(body.object) or {}), **body.mapping}
         await save_settings({"mapping": mapping})
-    job = {"id": _id(), "upload_id": upload_id, "filename": up.get("filename"), "size": up.get("size"), "object": body.object, "full_list": body.full_list,
+    job = {"id": _id(), "upload_id": upload_id, "filename": up.get("filename"), "size": up.get("size"), "total_rows": up.get("rows"),
+           "object": body.object, "full_list": body.full_list,
            "mapping": body.mapping or {}, "status": "queued", "by": user["email"], "created_at": now_iso(), "counts": {}}
     await _db().crm_imports.insert_one(dict(job))
-    asyncio.create_task(run_import(job["id"]))
+    if os.environ.get("OPS_LOOP", "1") != "0":
+        kick()  # otherwise the process running the ops loop picks it up within a minute
     job.pop("_id", None)
     return job
 
 
 @router.get("/imports")
 async def list_imports():
-    return await _db().crm_imports.find({}, {"_id": 0, "mapping": 0}).sort("created_at", -1).to_list(50)
+    jobs = await _db().crm_imports.find({}, {"_id": 0, "mapping": 0}).sort("created_at", -1).to_list(50)
+    stale = _stale_iso()
+    for j in jobs:
+        j["stalled"] = j.get("status") in ("running", "linking") and (j.get("heartbeat_at") or "") < stale
+        j["can_resume"] = j["stalled"] or j.get("status") in ("failed", "cancelled")
+    return jobs
+
+
+@router.post("/imports/{import_id}/resume", dependencies=[admin_only])
+async def resume_import(import_id: str):
+    """Continue an import from where it stopped. Rows already imported are kept."""
+    db = _db()
+    job = await db.crm_imports.find_one({"id": import_id}, {"_id": 0})
+    if not job:
+        raise HTTPException(status_code=404, detail="Import not found")
+    if job["status"] == "done":
+        raise HTTPException(status_code=409, detail="This import has finished")
+    if job["status"] in ("running", "linking") and (job.get("heartbeat_at") or "") >= _stale_iso():
+        return {"status": job["status"], "message": "It is running"}
+    if job.get("upload_id") and not await _ensure_file(job["upload_id"]):
+        raise HTTPException(status_code=410, detail="The file is no longer on the server. Upload it again: rows already imported are kept.")
+    status = "linking" if job.get("rows_finished_at") and job["status"] != "cancelled" else "queued"
+    await db.crm_imports.update_one({"id": import_id}, {"$set": {"status": status, "heartbeat_at": None, "finished_at": None, "error": None}})
+    if os.environ.get("OPS_LOOP", "1") != "0":
+        kick()
+    return {"status": status}
+
+
+@router.post("/imports/{import_id}/cancel", dependencies=[admin_only])
+async def cancel_import(import_id: str):
+    res = await _db().crm_imports.update_one({"id": import_id, "status": {"$in": ["queued", "running"]}},
+                                             {"$set": {"status": "cancelled", "finished_at": now_iso()}})
+    if not res.matched_count:
+        raise HTTPException(status_code=409, detail="Only a waiting or running import can be stopped")
+    return {"status": "cancelled"}
 
 
 @router.post("/relink", dependencies=[admin_only])
-async def post_relink():
-    counts = await relink()
-    await snapshot()
-    return counts
+async def post_relink(user: dict = Depends(get_current_admin)):
+    """Rebuild links in the background, as an entry in the import list (it continues after a restart)."""
+    db = _db()
+    if await db.crm_imports.find_one({"object": "links", "status": "linking"}):
+        return {"status": "linking", "message": "Already rebuilding"}
+    job = {"id": _id(), "upload_id": None, "object": "links", "filename": "Rebuild links", "status": "linking", "by": user["email"],
+           "created_at": now_iso(), "rows_finished_at": now_iso(), "counts": {}, "heartbeat_at": None}
+    await db.crm_imports.insert_one(dict(job))
+    if os.environ.get("OPS_LOOP", "1") != "0":
+        kick()
+    return {"status": "linking", "id": job["id"]}
 
 
 class SettingsIn(BaseModel):

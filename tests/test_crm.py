@@ -275,3 +275,88 @@ def test_home_and_golive_show_the_crm(app):
     assert home["data"]["crm"]["open_count"] >= 1
     checks = {c["key"]: c for c in client.get("/api/admin/pipeline/readiness").json()["checks"]}
     assert checks["crm_data"]["state"] == "ok" and checks["digiprise_sync"]["state"] == "info"
+
+
+def _upload(client, rows, name):
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+    w.writeheader()
+    for r in rows:
+        w.writerow(r)
+    data = buf.getvalue().encode()
+    up = client.post("/api/admin/crm/uploads", json={"filename": name, "size": len(data)}).json()
+    assert client.put(f"/api/admin/crm/uploads/{up['id']}", params={"offset": 0}, content=data).status_code == 200
+    client.post(f"/api/admin/crm/uploads/{up['id']}/preview", json={})
+    return up["id"]
+
+
+def test_import_cut_short_continues_from_its_checkpoint(app, monkeypatch):
+    client, db = app
+    rows = [{"Company name": f"Resume Co {i}", "Company domain name": f"resume{i}.example", "Industry": "Retail"}
+            for i in range(1, 1201)]
+    uid = _upload(client, rows, "companies.csv")
+    job = client.post(f"/api/admin/crm/uploads/{uid}/import", json={"object": "company"}).json()
+    assert job["total_rows"] == 1200
+    # The server dies after the first batch: the job is left "running" and the disk is wiped.
+    real_flush_batch = crm.BATCH
+    calls = {"n": 0}
+    orig = crm.ingest
+
+    async def dying(*a, **kw):
+        prog = kw["progress"]
+
+        async def stop_after_first(counts, read):
+            await prog(counts, read)
+            calls["n"] += 1
+            raise SystemExit  # not an Exception: like the process being killed
+        kw["progress"] = stop_after_first
+        return await orig(*a, **kw)
+    monkeypatch.setattr(crm, "ingest", dying)
+    with pytest.raises(SystemExit):
+        run(crm.run_import(job["id"]))
+    monkeypatch.setattr(crm, "ingest", orig)
+    cur = run(db.crm_imports.find_one({"id": job["id"]}))
+    assert cur["status"] == "running" and cur["rows_done"] == real_flush_batch
+    os.remove(crm._upload_path(uid))
+    run(db.crm_imports.update_one({"id": job["id"]}, {"$set": {"heartbeat_at": "2000-01-01T00:00:00+00:00"}}))  # no heartbeat since
+    listed = next(j for j in client.get("/api/admin/crm/imports").json() if j["id"] == job["id"])
+    assert listed["stalled"] and listed["can_resume"]
+    run(crm.run_import())
+    cur = run(db.crm_imports.find_one({"id": job["id"]}))
+    assert cur["status"] == "done", cur
+    assert cur["resumed_from"] == real_flush_batch and cur["counts"]["added"] == 1200 and cur["counts"]["read"] == 1200
+    assert run(db.crm_companies.count_documents({"name": {"$regex": "^Resume Co "}})) == 1200
+    assert not run(db.crm_upload_parts.count_documents({"upload_id": uid}))  # cleaned up once done
+
+
+def test_imports_run_companies_first_and_can_be_resumed_or_stopped(app):
+    client, db = app
+    contacts = _upload(client, [{"Name": "Ola Order", "Email": "ola@order.example", "Company name": "Order Co", "Contact ID": "ct-order"}], "contacts.csv")
+    companies = _upload(client, [{"Company name": "Order Co", "Company domain name": "order.example"}], "companies.csv")
+    j1 = client.post(f"/api/admin/crm/uploads/{contacts}/import", json={"object": "contact"}).json()
+    j2 = client.post(f"/api/admin/crm/uploads/{companies}/import", json={"object": "company"}).json()
+    run(crm.run_import())
+    a, b = (run(db.crm_imports.find_one({"id": j})) for j in (j1["id"], j2["id"]))
+    assert a["status"] == b["status"] == "done"
+    assert b["rows_finished_at"] < a["rows_finished_at"]  # companies went first
+    co = run(db.crm_companies.find_one({"name": "Order Co"}))
+    assert run(db.crm_contacts.find_one({"email": "ola@order.example"}))["company_id"] == co["id"]
+    assert client.post(f"/api/admin/crm/imports/{j1['id']}/resume").status_code == 409  # finished
+    third = _upload(client, [{"Company name": "Stop Co", "Company domain name": "stop.example"}], "companies.csv")
+    j3 = client.post(f"/api/admin/crm/uploads/{third}/import", json={"object": "company"}).json()
+    assert client.post(f"/api/admin/crm/imports/{j3['id']}/cancel").json()["status"] == "cancelled"
+    run(crm.run_import())
+    assert not run(db.crm_companies.find_one({"name": "Stop Co"}))
+    assert client.post(f"/api/admin/crm/imports/{j3['id']}/resume").json()["status"] == "queued"
+    run(crm.run_import())
+    assert run(db.crm_companies.find_one({"name": "Stop Co"}))
+
+
+def test_rebuild_links_runs_in_the_background(app):
+    client, db = app
+    r = client.post("/api/admin/crm/relink").json()
+    assert r["status"] == "linking"
+    assert client.post("/api/admin/crm/relink").json()["message"] == "Already rebuilding"
+    run(crm.run_import())
+    job = run(db.crm_imports.find_one({"id": r["id"]}))
+    assert job["status"] == "done" and "linked_deals_linked" in job["counts"]
