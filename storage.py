@@ -85,13 +85,52 @@ async def usage(fresh: bool = False) -> dict:
     except Exception:  # noqa: BLE001  not available (a test database): unknown, so nothing is blocked
         st = {"dataSize": 0, "indexSize": 0, "unknown": True}
     used = int(st.get("dataSize", 0)) + int(st.get("indexSize", 0))
+    # Atlas counts every database on the cluster against the plan, not only MarkHub's.
+    dbs = await databases()
+    others = sum(d["used_bytes"] for d in dbs if not d["current"])
+    used += others
     limit = int(cfg["limit_mb"]) * MB
     out = {"used_bytes": used, "used_mb": round(used / MB, 1), "limit_mb": cfg["limit_mb"], "pct": round(used * 100 / limit, 1) if limit else 0,
            "target_pct": cfg["target_pct"], "ceiling_pct": cfg["ceiling_pct"], "data_mb": round(st.get("dataSize", 0) / MB, 1),
-           "index_mb": round(st.get("indexSize", 0) / MB, 1), "objects": st.get("objects")}
+           "index_mb": round(st.get("indexSize", 0) / MB, 1), "objects": st.get("objects"),
+           "other_databases_mb": round(others / MB, 1), "databases": dbs}
     out["room_mb"] = round(limit * cfg["ceiling_pct"] / 100 / MB - out["used_mb"], 1)
     _cache.update(at=time.monotonic(), value=out)
     return out
+
+
+SYSTEM_DBS = {"admin", "local", "config"}
+
+
+async def databases() -> List[dict]:
+    """Every database on the cluster with its size (data plus indexes). Empty when the account can't list them."""
+    db = _db()
+    client = getattr(db, "client", None)
+    rows = []
+    try:
+        names = await asyncio.wait_for(client.list_database_names(), 10) if client is not None else []
+    except Exception:  # noqa: BLE001
+        return []
+    for name in names:
+        if name in SYSTEM_DBS:
+            continue
+        try:
+            st = await asyncio.wait_for(client[name].command("dbStats"), 10)
+        except Exception:  # noqa: BLE001
+            continue
+        b = int(st.get("dataSize", 0)) + int(st.get("indexSize", 0))
+        rows.append({"name": name, "used_bytes": b, "mb": round(b / MB, 1), "current": name == db.name})
+    return sorted(rows, key=lambda r: -r["used_bytes"])
+
+
+async def writes_blocked() -> bool:
+    """True when Atlas refuses writes (plan storage used up). Checked with a tiny write."""
+    try:
+        await _db().settings.update_one({"key": "storage_probe"}, {"$set": {"key": "storage_probe", "at": datetime.now(timezone.utc).isoformat()}},
+                                        upsert=True)
+    except Exception as exc:  # noqa: BLE001
+        return getattr(exc, "code", None) == 8000 or "space quota" in str(exc)
+    return False
 
 
 async def collections() -> List[dict]:
@@ -282,7 +321,8 @@ async def startup_tasks(retry_seconds: int = 60, attempts: int = 180) -> None:
 async def get_storage():
     u = await usage(fresh=True)
     log = await _db().storage_log.find({}, {"_id": 0}).sort("at", -1).to_list(10)
-    return {"usage": u, "collections": (await collections())[:15], "rules": [{k: r[k] for k in ("coll", "label", "days", "floor")} for r in RULES],
+    import filestore
+    return {"writes_blocked": await writes_blocked(), "files_rescue": filestore.rescue_state(), "usage": u, "collections": (await collections())[:15], "rules": [{k: r[k] for k in ("coll", "label", "days", "floor")} for r in RULES],
             "log": log}
 
 
@@ -374,3 +414,30 @@ async def post_files_move():
     out = await filestore.offload(limit=25)
     _cache["value"] = None
     return {**out, "status": await filestore.status()}
+
+
+class DropDbIn(BaseModel):
+    name: str
+    confirm: str
+
+
+@router.post("/databases/delete", dependencies=[admin_only])
+async def post_drop_database(body: DropDbIn, user: dict = Depends(get_current_admin)):
+    """Delete another database on the cluster (an old copy or a test database). Never MarkHub's own database."""
+    name = body.name.strip()
+    if name in SYSTEM_DBS or name == _db().name:
+        raise HTTPException(status_code=422, detail="This database can't be deleted here")
+    if body.confirm.strip() != name:
+        raise HTTPException(status_code=422, detail="Type the database name to confirm")
+    sizes = {d["name"]: d["mb"] for d in await databases()}
+    if name not in sizes:
+        raise HTTPException(status_code=404, detail="No database with that name")
+    await _db().client.drop_database(name)
+    _cache["value"] = None
+    logger.warning("database %s deleted by %s", name, user["email"])
+    try:
+        await _db().storage_log.insert_one({"at": datetime.now(timezone.utc).isoformat(), "reason": f"database {name} deleted", "by": user["email"],
+                                         "freed_mb": sizes[name]})
+    except Exception:  # noqa: BLE001  writes may still be blocked
+        pass
+    return {"ok": True, "usage": await usage(fresh=True)}

@@ -197,6 +197,9 @@ async def unlock(slug: str, body: UnlockIn):
 async def serve_file(file_id: str, name: str, request: Request, t: Optional[str] = None):
     f = await db.files.find_one({"id": file_id}, {"_id": 0})
     if not f:
+        import filestore  # a record waiting to be put back after the database was full
+        f = filestore.pending_record(file_id)
+    if not f:
         raise HTTPException(status_code=404, detail="Not found")
     allowed = f["kind"] == "image" or (t and _check_signed(file_id, t))
     if not allowed:
