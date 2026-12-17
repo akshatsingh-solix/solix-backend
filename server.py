@@ -231,6 +231,8 @@ import core  # noqa: E402 - the owner's core controls
 app.include_router(crm_sync.router)  # before crm.router: /crm/connection must not match /crm/{...}
 app.include_router(crm_sync.public)
 app.include_router(crm.router)
+import storage  # noqa: E402
+app.include_router(storage.router)
 app.include_router(core.router)
 
 # Innermost first: readable JSON errors, then idempotent writes (resilience.py). Both sit inside CORS, so the
@@ -251,11 +253,24 @@ app.add_middleware(
 )
 
 
+async def _step(name: str, coro):
+    """One start-up step. A failure is logged and start-up goes on: a full database (Atlas refuses every write when
+    the plan's storage is used up) or a slow index must never keep the API, and the website with it, from starting."""
+    try:
+        return await coro
+    except Exception as exc:  # noqa: BLE001
+        if getattr(exc, "code", None) == 8000 or "space quota" in str(exc):
+            logger.error("Start-up step %s skipped: the database is full (no writes allowed). Free space or raise the plan.", name)
+        else:
+            logger.exception("Start-up step %s failed; carrying on", name)
+        return None
+
+
 @app.on_event("startup")
 async def on_startup():
     # Index creation is idempotent; running it concurrently turns ~40 round trips
     # to the database into about one, so a cold start answers sooner.
-    await asyncio.gather(
+    await _step("indexes", asyncio.gather(
         db.submissions.create_index("created_at"),
         db.submissions.create_index("type"),
         db.chat_messages.create_index([("session_id", 1), ("created_at", 1)]),
@@ -371,20 +386,20 @@ async def on_startup():
         db.mcp_tokens.create_index("user_id"),
         db.idempotency.create_index("key", unique=True),  # a retried write runs once (resilience.py)
         db.idempotency.create_index("expires_at", expireAfterSeconds=0),
-    )
-    await internal_traffic.ensure_indexes()
-    await crm.ensure_indexes()
-    await asyncio.gather(db.crm_webhook_events.create_index("key", unique=True), db.crm_webhook_events.create_index("at"),
-                         db.core_audit.create_index([("at", -1)]), db.crm_connection_log.create_index([("at", -1)]))
-    await seed_admin()
+    ))
+    await _step("internal traffic indexes", internal_traffic.ensure_indexes())
+    await _step("crm indexes", crm.ensure_indexes())
+    await _step("crm log indexes", asyncio.gather(db.crm_webhook_events.create_index("key", unique=True), db.crm_webhook_events.create_index("at"),
+                                                  db.core_audit.create_index([("at", -1)]), db.crm_connection_log.create_index([("at", -1)])))
+    await _step("admin", seed_admin())
     # Build the tool router's indexes now, so the first request routes in well under a millisecond, not ~13 ms.
     import tool_registry
     for surface in ("sol", "mcp"):
         tool_registry.REGISTRY.route("warm up", surface)
     import radar_service  # Settings → Sales team becomes the Leads Radar's reps, once
-    team_changed = await radar_service.ensure_sales_team()
-    atlas_changed = await radar_service.ensure_territory_atlas()  # the Nov 2026 territory atlas, once per database
-    mailboxes = await people.ensure_roster_emails()  # confirmed sales mailboxes, once per database
+    team_changed = await _step("sales team", radar_service.ensure_sales_team())
+    atlas_changed = await _step("territory atlas", radar_service.ensure_territory_atlas())  # the Nov 2026 territory atlas, once per database
+    mailboxes = await _step("roster emails", people.ensure_roster_emails())  # confirmed sales mailboxes, once per database
     if atlas_changed or team_changed or (mailboxes and (mailboxes["changed"] or mailboxes["added"])):
         asyncio.create_task(radar_service.recompute_all())
     # Sol knows every published item from the first message, and keeps up on its own. Every process needs its own
@@ -394,8 +409,9 @@ async def on_startup():
     # that only serves requests: with several API containers (e.g. on AWS ECS behind a load balancer) set it on all
     # of them but one, or run one separate worker container with OPS_LOOP=1 and the rest with 0.
     if os.environ.get("OPS_LOOP", "1") != "0":
-        await resume_interrupted()  # website migration jobs cut short by a restart
+        await _step("resume migrations", resume_interrupted())  # website migration jobs cut short by a restart
         asyncio.create_task(crm.resume_imports())  # CRM imports cut short by a restart
+        asyncio.create_task(storage.startup_tasks())  # one-time CRM clean-up, then storage clean-up
         asyncio.create_task(_rescore_loop())
         import site_knowledge
         if site_knowledge.sites():  # Sol learns www.solix.com (SOL_WORDPRESS_SITES); daily, after a warm-up

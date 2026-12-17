@@ -467,6 +467,12 @@ async def background_loop() -> None:
             await crm.resume_imports()
         except Exception:  # noqa: BLE001
             logger.exception("CRM import resume failed")
+        if n % 60 == 30:
+            try:  # keep the database well inside its plan (storage.py)
+                import storage
+                await storage.housekeep()
+            except Exception:  # noqa: BLE001
+                logger.exception("storage clean-up failed")
         if n % 5 == 2:
             try:  # Digiprise pull, when the connection is on and its interval has passed (crm_sync.py)
                 import crm_sync
