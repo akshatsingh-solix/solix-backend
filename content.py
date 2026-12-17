@@ -210,6 +210,16 @@ async def serve_file(file_id: str, name: str, request: Request, t: Optional[str]
         "Cache-Control": ("private" if t else "public") + ", max-age=31536000, immutable",
         "Content-Disposition": ("inline" if f["kind"] in ("image", "pdf") else "attachment") + f'; filename="{f["name"]}"',
     }
+    if f.get("store") == "s3":
+        # The bytes live in file storage: send the browser there with a short-lived signed link (same name and type).
+        import filestore
+        cfg = await filestore.config(with_secret=True)
+        if not cfg["ready"]:
+            raise HTTPException(status_code=503, detail="File storage is not connected. Check Settings → Database storage.")
+        link = filestore.signed_url(cfg, f["key"], expires=3600, filename=f["name"], inline=f["kind"] in ("image", "pdf"),
+                                    content_type=f["content_type"])
+        return Response(status_code=302, headers={"Location": link, "Cache-Control": ("private" if t else "public") + ", max-age=600",
+                                                  "X-Content-Type-Options": "nosniff"})
     if cache.etag_matches(request, etag):
         return Response(status_code=304, headers=headers)
     return Response(content=bytes(f["data"]), media_type=f["content_type"], headers=headers)
@@ -586,9 +596,12 @@ async def store_file(data: bytes, raw_name: str, by: str) -> dict:
     existing = await db.files.find_one({"sha256": sha}, {"_id": 0, "data": 0})
     if existing:
         return existing
-    doc = {"id": uuid.uuid4().hex, "name": name, "content_type": ctype, "kind": kind, "size": len(data), "sha256": sha, "data": Binary(data), "created_at": now_iso(), "created_by": by}
+    doc = {"id": uuid.uuid4().hex, "name": name, "content_type": ctype, "kind": kind, "size": len(data), "sha256": sha, "created_at": now_iso(), "created_by": by}
+    import filestore  # bytes go to file storage when it is connected, else into the database
+    if not await filestore.save_new(doc, data):
+        doc["data"] = Binary(data)
     await db.files.insert_one(dict(doc))
-    doc.pop("data")
+    doc.pop("data", None)
     doc.pop("_id", None)
     return doc
 

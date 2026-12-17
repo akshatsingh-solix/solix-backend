@@ -206,38 +206,68 @@ CRM_DATA = ["crm_deals", "crm_companies", "crm_contacts", "crm_deal_events", "cr
             "crm_webhook_events"]
 
 
-async def purge_crm(by: str) -> dict:
-    """Remove every imported CRM record and its links. Kept: CRM rules and field matching, saved reports, the Digiprise
-    connection. Dropping collections frees space even when the database is full."""
+async def _drop_crm() -> float:
+    """Drop the imported CRM collections. Allowed, and frees space, even while Atlas blocks writes."""
     db = _db()
-    sizes = {r["name"]: r["mb"] for r in await collections()}
-    freed = round(sum(sizes.get(c, 0) for c in CRM_DATA), 1)
+    try:
+        sizes = {r["name"]: r["mb"] for r in await collections()}
+    except Exception:  # noqa: BLE001
+        sizes = {}
     for c in CRM_DATA:
         await db.drop_collection(c)
+    _cache["value"] = None
+    return round(sum(sizes.get(c, 0) for c in CRM_DATA), 1)
+
+
+async def _finish_crm_purge(by: str, freed: float) -> None:
+    """The writes after the drop. Atlas can keep blocking writes for a few minutes after space is freed."""
+    db = _db()
     await db.companies.update_many({"crm": {"$exists": True}}, {"$unset": {"crm": ""}})
     await db.leads.update_many({"crm": {"$exists": True}}, {"$unset": {"crm": ""}})
-    import crm
     import cache
+    import crm
     await crm.ensure_indexes()
     cache.bump("crm")
-    _cache["value"] = None
     await db.storage_log.insert_one({"at": datetime.now(timezone.utc).isoformat(), "reason": "CRM data deleted", "by": by, "freed_mb": freed})
     logger.warning("CRM data deleted by %s (%s MB)", by, freed)
+
+
+async def purge_crm(by: str) -> dict:
+    """Remove every imported CRM record and its links. Kept: CRM rules and field matching, saved reports, the Digiprise
+    connection."""
+    freed = await _drop_crm()
+    await _finish_crm_purge(by, freed)
     return {"freed_mb": freed}
 
 
 ONE_TIME = "crm_purge_2026_12_17"  # the owner asked for the partial import of 17 Dec 2026 to be removed
 
 
-async def startup_tasks() -> None:
-    """Run once after a start, when the previous server has stopped: the one-time CRM clean-up, then clean-up."""
+async def one_time_done() -> bool:
+    doc = await _db().settings.find_one({"key": "storage_migrations"}, {"_id": 0}) or {}
+    return ONE_TIME in (doc.get("done") or [])
+
+
+async def startup_tasks(retry_seconds: int = 60, attempts: int = 180) -> None:
+    """Run after a start, once the previous server has stopped: the one-time CRM clean-up, then clean-up.
+    The drop happens once; the writes that follow (and the marker that stops it running again) are retried until
+    Atlas accepts writes again. Until the marker is written, CRM imports are refused, so a new import can never be
+    dropped by a later start."""
     await asyncio.sleep(90)  # the server this one replaces may still be writing for a moment
-    db = _db()
     try:
-        done = await db.settings.find_one({"key": "storage_migrations"}, {"_id": 0}) or {}
-        if ONE_TIME not in (done.get("done") or []):
-            await purge_crm("one-time clean-up (owner request, 17 Dec 2026)")
-            await db.settings.update_one({"key": "storage_migrations"}, {"$addToSet": {"done": ONE_TIME}}, upsert=True)
+        if not await one_time_done():
+            by = "one-time clean-up (owner request, 17 Dec 2026)"
+            freed = await _drop_crm()
+            logger.warning("one-time CRM clean-up: dropped %s MB; finishing", freed)
+            for i in range(attempts):
+                try:
+                    await _finish_crm_purge(by, freed)
+                    await _db().settings.update_one({"key": "storage_migrations"}, {"$addToSet": {"done": ONE_TIME}}, upsert=True)
+                    break
+                except Exception as exc:  # noqa: BLE001  usually Atlas still blocking writes
+                    if i == 0 or i % 10 == 0:
+                        logger.warning("one-time CRM clean-up waiting for writes to reopen: %s", str(exc)[:200])
+                    await asyncio.sleep(retry_seconds)
     except Exception:  # noqa: BLE001
         logger.exception("one-time CRM clean-up failed; it runs again at the next start")
     try:
@@ -287,3 +317,58 @@ async def post_purge_crm(body: PurgeIn, user: dict = Depends(get_current_admin))
     if body.confirm.strip().upper() != "DELETE CRM DATA":
         raise HTTPException(status_code=422, detail='Type "DELETE CRM DATA" to confirm')
     return await purge_crm(user["email"])
+
+
+# --- File storage (filestore.py): uploaded files kept outside the database ----------------------------------------------
+
+class FileStoreIn(BaseModel):
+    endpoint: Optional[str] = Field(default=None, max_length=300)
+    bucket: Optional[str] = Field(default=None, max_length=100)
+    region: Optional[str] = Field(default=None, max_length=50)
+    access_key: Optional[str] = Field(default=None, max_length=200)
+    secret: Optional[str] = Field(default=None, max_length=300)
+    enabled: Optional[bool] = None
+
+
+def _public_cfg(cfg: dict) -> dict:
+    return {k: cfg[k] for k in ("endpoint", "bucket", "region", "access_key", "enabled", "has_secret", "ready")}
+
+
+@router.get("/files")
+async def get_files():
+    import filestore
+    return {"config": _public_cfg(await filestore.config()), "status": await filestore.status()}
+
+
+@router.put("/files", dependencies=[admin_only])
+async def put_files(body: FileStoreIn, user: dict = Depends(get_current_admin)):
+    import crm_sync
+    import filestore
+    changes = {k: (v.strip() if isinstance(v, str) else v) for k, v in body.model_dump().items() if v is not None and k != "secret"}
+    if changes.get("endpoint"):
+        changes["endpoint"] = changes["endpoint"].rstrip("/")
+        if not changes["endpoint"].startswith("https://"):
+            raise HTTPException(status_code=422, detail="The endpoint must start with https://")
+    if body.secret:
+        changes["secret_enc"] = crm_sync._encrypt(body.secret.strip())
+    changes["updated_by"] = user["email"]
+    await _db().settings.update_one({"key": "filestore"}, {"$set": changes}, upsert=True)
+    return {"config": _public_cfg(await filestore.config()), "status": await filestore.status()}
+
+
+@router.post("/files/test", dependencies=[admin_only])
+async def post_files_test():
+    import filestore
+    cfg = await filestore.config(with_secret=True)
+    if not (cfg["endpoint"] and cfg["bucket"] and cfg["access_key"] and cfg["has_secret"]):
+        raise HTTPException(status_code=422, detail="Enter the endpoint, bucket, access key and secret first")
+    return await filestore.test_connection(cfg)
+
+
+@router.post("/files/move", dependencies=[admin_only])
+async def post_files_move():
+    """Move the next batch now (the server also does this every minute)."""
+    import filestore
+    out = await filestore.offload(limit=25)
+    _cache["value"] = None
+    return {**out, "status": await filestore.status()}

@@ -1917,6 +1917,8 @@ async def start_import(upload_id: str, body: ImportIn, user: dict = Depends(get_
         raise HTTPException(status_code=404, detail="Upload not found: start again")
     up = await _db().crm_uploads.find_one({"id": upload_id}, {"_id": 0}) or {}
     import storage
+    if not await storage.one_time_done():
+        raise HTTPException(status_code=409, detail="The database clean-up is still finishing. Try again in a few minutes.")
     room = await storage.room_for(body.object, int(up.get("rows") or 0))
     if not room["ok"]:
         raise HTTPException(status_code=507, detail=(

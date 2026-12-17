@@ -118,3 +118,29 @@ def test_one_time_crm_clean_up_runs_once(app, monkeypatch):
     run(db.crm_companies.insert_one({"id": "co2", "name": "New import"}))
     run(storage.startup_tasks())
     assert run(db.crm_companies.count_documents({})) == 1  # not again
+
+
+def test_imports_wait_for_the_one_time_clean_up(app, monkeypatch):
+    client, db = app
+    fake_usage(monkeypatch, [40])
+    run(db.settings.delete_one({"key": "storage_migrations"}))
+    up = client.post("/api/admin/crm/uploads", json={"filename": "c.csv", "size": 20}).json()
+    client.put(f"/api/admin/crm/uploads/{up['id']}", params={"offset": 0}, content=b"Company name\nAcme\n")
+    r = client.post(f"/api/admin/crm/uploads/{up['id']}/import", json={"object": "company"})
+    assert r.status_code == 409 and "clean-up" in r.json()["detail"]
+    calls = {"n": 0}
+    real = storage._finish_crm_purge
+
+    async def blocked_twice(by, freed):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RuntimeError("Writes are blocked")
+        return await real(by, freed)
+
+    async def no_wait(_):
+        return None
+    monkeypatch.setattr(storage, "_finish_crm_purge", blocked_twice)
+    monkeypatch.setattr(storage.asyncio, "sleep", no_wait)
+    run(storage.startup_tasks())
+    assert calls["n"] == 3 and run(storage.one_time_done())
+    assert client.post(f"/api/admin/crm/uploads/{up['id']}/import", json={"object": "company"}).status_code == 200
