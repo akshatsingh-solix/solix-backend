@@ -48,6 +48,32 @@ Only the fields MarkHub uses are stored. Blank fields and unused export columns 
 descriptions, phones, addresses, website, time zone, unmatched columns. On the December 2026 exports (88k companies,
 102k contacts, 2.8k deals) the CRM takes 167 MB with indexes, against 374 MB before.
 
+## Uploaded files live outside the database
+
+Uploaded files (PDFs, images, documents, and the ones copied from solix.com) took 312 MB of the 512 MB plan. Files
+belong in file storage built for them, so MarkHub keeps them in an S3-compatible bucket and keeps only a small record
+of each file in MongoDB.
+
+* **Which storage:** Cloudflare R2 (free up to 10 GB, no download charges) or Amazon S3. Any S3-compatible service works.
+* **Connect it:** Settings → Database storage → File storage. Enter the endpoint, bucket, access key and secret, then
+  **Test**. The secret is stored encrypted and never shown again. Or set `FILES_S3_ENDPOINT`, `FILES_S3_BUCKET`,
+  `FILES_S3_REGION`, `FILES_S3_ACCESS_KEY` and `FILES_S3_SECRET` on the server.
+* **Moving existing files:** once connected, the server moves 25 files a minute. Each copy is uploaded, its size is
+  checked in the bucket, and only then is the database copy removed. A file whose checksum doesn't match its record
+  stays where it is. Stopping and restarting is safe. **Move now** moves the next batch at once.
+* **New uploads** go straight to the bucket. If the bucket can't be reached, the file is kept in the database instead,
+  so an upload never fails because of it.
+* **Links don't change.** `/api/files/{id}/{name}` checks access exactly as before (images public, documents only
+  when live and not gated, or with a signed link), then sends the browser to a signed bucket link that lasts an hour.
+* **Email attachments** are read from wherever the file is.
+* Keep the bucket **private**. MarkHub signs every link.
+
+Cloudflare R2, step by step: Cloudflare dashboard → R2 → Create bucket (for example `markhub-files`) → Manage R2 API
+tokens → Create API token with *Object Read & Write* on that bucket. Copy the Access Key ID, the Secret Access Key and
+the S3 endpoint (`https://<account id>.r2.cloudflarestorage.com`). Region: `auto`.
+
+Code: `filestore.py`, tests in `tests/test_filestore.py`.
+
 ## Settings → Storage (owner only)
 
 Usage against the plan, the largest collections, retention periods, recent clean-ups, **Clean up now**, and

@@ -317,3 +317,58 @@ async def post_purge_crm(body: PurgeIn, user: dict = Depends(get_current_admin))
     if body.confirm.strip().upper() != "DELETE CRM DATA":
         raise HTTPException(status_code=422, detail='Type "DELETE CRM DATA" to confirm')
     return await purge_crm(user["email"])
+
+
+# --- File storage (filestore.py): uploaded files kept outside the database ----------------------------------------------
+
+class FileStoreIn(BaseModel):
+    endpoint: Optional[str] = Field(default=None, max_length=300)
+    bucket: Optional[str] = Field(default=None, max_length=100)
+    region: Optional[str] = Field(default=None, max_length=50)
+    access_key: Optional[str] = Field(default=None, max_length=200)
+    secret: Optional[str] = Field(default=None, max_length=300)
+    enabled: Optional[bool] = None
+
+
+def _public_cfg(cfg: dict) -> dict:
+    return {k: cfg[k] for k in ("endpoint", "bucket", "region", "access_key", "enabled", "has_secret", "ready")}
+
+
+@router.get("/files")
+async def get_files():
+    import filestore
+    return {"config": _public_cfg(await filestore.config()), "status": await filestore.status()}
+
+
+@router.put("/files", dependencies=[admin_only])
+async def put_files(body: FileStoreIn, user: dict = Depends(get_current_admin)):
+    import crm_sync
+    import filestore
+    changes = {k: (v.strip() if isinstance(v, str) else v) for k, v in body.model_dump().items() if v is not None and k != "secret"}
+    if changes.get("endpoint"):
+        changes["endpoint"] = changes["endpoint"].rstrip("/")
+        if not changes["endpoint"].startswith("https://"):
+            raise HTTPException(status_code=422, detail="The endpoint must start with https://")
+    if body.secret:
+        changes["secret_enc"] = crm_sync._encrypt(body.secret.strip())
+    changes["updated_by"] = user["email"]
+    await _db().settings.update_one({"key": "filestore"}, {"$set": changes}, upsert=True)
+    return {"config": _public_cfg(await filestore.config()), "status": await filestore.status()}
+
+
+@router.post("/files/test", dependencies=[admin_only])
+async def post_files_test():
+    import filestore
+    cfg = await filestore.config(with_secret=True)
+    if not (cfg["endpoint"] and cfg["bucket"] and cfg["access_key"] and cfg["has_secret"]):
+        raise HTTPException(status_code=422, detail="Enter the endpoint, bucket, access key and secret first")
+    return await filestore.test_connection(cfg)
+
+
+@router.post("/files/move", dependencies=[admin_only])
+async def post_files_move():
+    """Move the next batch now (the server also does this every minute)."""
+    import filestore
+    out = await filestore.offload(limit=25)
+    _cache["value"] = None
+    return {**out, "status": await filestore.status()}

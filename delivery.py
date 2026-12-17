@@ -146,9 +146,14 @@ async def deliver(sub: dict, *, base: str, resend_of: Optional[str] = None, forc
         download_url = base + file_url(f, _signed(f["id"], days * 86400))
         limit = float(settings["attach_max_mb"]) * 1024 * 1024
         if settings["attach"] and emailer.supports_attachments() and f["size"] <= limit:
-            full = await database.db.files.find_one({"id": f["id"]}, {"_id": 0, "data": 1})
-            if full:
-                attachments = [{"name": f["name"], "content_type": f["content_type"], "data": bytes(full["data"])}]
+            import filestore
+            try:
+                data = await filestore.read(f)
+            except Exception:  # noqa: BLE001  (the download link still goes out)
+                logger.warning("could not read %s for attaching", f["id"])
+                data = None
+            if data:
+                attachments = [{"name": f["name"], "content_type": f["content_type"], "data": data}]
     if not download_url and not page_url:
         return await done("skipped", "Nothing to deliver for this form (no resource given)")
 
