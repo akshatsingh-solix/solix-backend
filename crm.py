@@ -189,6 +189,24 @@ def _keep_local(existing: dict, new: dict) -> dict:
     return kept
 
 
+_BLANK = (None, "", [], {})
+_NOT_STORED_WHEN_BLANK_EXEMPT = ("id", "match_key", "in_source")
+
+
+def _compact(doc: dict) -> dict:
+    """Leave blank fields out: old Digiprise records have many, and the database's storage is limited."""
+    return {k: v for k, v in doc.items() if k in _NOT_STORED_WHEN_BLANK_EXEMPT or not (v is None or (isinstance(v, (str, list, dict)) and not v))}
+
+
+def db_full(exc: BaseException) -> bool:
+    """Atlas refuses writes when the plan's storage is used up (code 8000, 'over your space quota')."""
+    return getattr(exc, "code", None) == 8000 or "space quota" in str(exc)
+
+
+DB_FULL_MESSAGE = ("The database is full: its plan's storage is used up, so nothing more can be saved. Free space or raise the "
+                   "MongoDB Atlas plan, then press Resume. Rows already imported are kept.")
+
+
 async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source: str, import_id: Optional[str] = None,
                  mapping: Optional[Dict[str, str]] = None, full_list: bool = False, by: str = "system", progress=None,
                  relink_after: bool = True, skip_rows: int = 0, start_counts: Optional[dict] = None) -> dict:
@@ -247,14 +265,16 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                 changed = any(old.get(k) != doc.get(k) and (old.get(k) or doc.get(k)) for k in doc if k not in ("synced_at", "import_id", "extra"))
                 counts["updated" if changed else "unchanged"] += 1
                 if changed or not old.get("in_source", True):
-                    ops_.append(UpdateOne({"id": old["id"]}, {"$set": doc}))
+                    sets = _compact(doc)
+                    gone = {k: "" for k in doc if k not in sets and k in old}  # only fields this import owns, now blank
+                    ops_.append(UpdateOne({"id": old["id"]}, {"$set": sets, **({"$unset": gone} if gone else {})}))
                 else:  # nothing changed: only mark it seen
                     ops_.append(UpdateOne({"id": old["id"]}, {"$set": {"synced_at": sync_at, "import_id": import_id, "in_source": True}}))
             else:
                 doc["id"] = _id()
                 doc["first_seen_at"] = sync_at
                 counts["added"] += 1
-                ops_.append(UpdateOne({"match_key": doc["match_key"]}, {"$setOnInsert": {"id": doc["id"]}, "$set": {k: v for k, v in doc.items() if k != "id"}},
+                ops_.append(UpdateOne({"match_key": doc["match_key"]}, {"$setOnInsert": {"id": doc["id"]}, "$set": {k: v for k, v in _compact(doc).items() if k != "id"}},
                                       upsert=True))
                 if obj == "deal":
                     events.extend(derived_events(doc, source, import_id, sync_at))
@@ -1342,9 +1362,15 @@ async def work() -> None:
                 except _Cancelled:
                     await _drop_upload(job["upload_id"])
                 except Exception as exc:  # noqa: BLE001
-                    logger.exception("CRM import %s failed", job["id"])
-                    await _db().crm_imports.update_one({"id": job["id"]}, {"$set": {"status": "failed", "finished_at": now_iso(),
-                                                                                     "error": str(exc)[:500]}})
+                    full = db_full(exc)
+                    logger.error("CRM import %s stopped: the database is full", job["id"]) if full else logger.exception("CRM import %s failed", job["id"])
+                    try:
+                        await _db().crm_imports.update_one({"id": job["id"]}, {"$set": {"status": "failed", "finished_at": now_iso(), "db_full": full,
+                                                                                         "error": DB_FULL_MESSAGE if full else str(exc)[:500]}})
+                    except Exception:  # noqa: BLE001  a full database can refuse even this; the job shows as stopped instead
+                        logger.exception("could not record the import failure")
+                    if full:
+                        return  # nothing else can be written either
                 continue
             mine = await _db().crm_imports.find({"runner": RUNNER, "status": "linking"}, {"_id": 0, "mapping": 0}).to_list(None)
             if not mine:

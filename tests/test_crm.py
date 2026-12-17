@@ -360,3 +360,14 @@ def test_rebuild_links_runs_in_the_background(app):
     run(crm.run_import())
     job = run(db.crm_imports.find_one({"id": r["id"]}))
     assert job["status"] == "done" and "linked_deals_linked" in job["counts"]
+
+
+def test_startup_and_imports_survive_a_full_database():
+    from pymongo.errors import OperationFailure
+    import server
+
+    async def full():
+        raise OperationFailure("you are over your space quota, using 512 MB of 512 MB", code=8000)
+    assert run(server._step("indexes", full())) is None  # logged, start-up carries on
+    assert crm.db_full(OperationFailure("over your space quota", code=8000))
+    assert crm._compact({"id": "1", "name": "A", "phone": None, "tags": [], "extra": {}, "in_source": True}) == {"id": "1", "name": "A", "in_source": True}
