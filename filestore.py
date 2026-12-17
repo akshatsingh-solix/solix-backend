@@ -17,6 +17,8 @@ Requests are signed with AWS Signature Version 4 (path-style addresses), written
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import hashlib
 import hmac
 import logging
@@ -232,8 +234,16 @@ async def offload(limit: int = 10) -> dict:
             logger.warning("moving file %s failed: %s", f["id"], exc)
             failed += 1
             continue
-        await db.files.update_one({"id": f["id"]}, {"$set": {"store": "s3", "key": key, "moved_at": datetime.now(timezone.utc).isoformat()},
-                                                   "$unset": {"data": ""}})
+        try:
+            await db.files.update_one({"id": f["id"]}, {"$set": {"store": "s3", "key": key, "moved_at": datetime.now(timezone.utc).isoformat()},
+                                                       "$unset": {"data": ""}})
+        except Exception as exc:  # noqa: BLE001
+            if not _db_full(exc):
+                raise
+            # Atlas is blocking writes, so a database copy can't be removed one at a time. Move them all at once.
+            logger.warning("the database is blocking writes; moving all files out in one step")
+            out = await rescue()
+            return {"moved": moved, "failed": failed, "freed_mb": round(freed / 1024 / 1024, 1), "ready": True, "rescue": out}
         moved += 1
         freed += len(data)
     if moved:
@@ -279,3 +289,118 @@ async def test_connection(cfg: dict) -> dict:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": _plain(str(exc))}
     return {"ok": back == body, "error": None if back == body else "The file read back differs"}
+
+
+# --- When Atlas blocks writes --------------------------------------------------------------------------------------------
+#
+# A full Atlas plan refuses inserts and updates, so the usual move (copy, then remove the database copy with an update)
+# can't free anything. Dropping a collection is still allowed. So, in this order, each step checked before the next:
+#   1. every file is copied to the bucket and its size checked there;
+#   2. the list of all file records (no bytes) is saved in the bucket as a manifest and read back;
+#   3. the files collection is dropped (this frees the space);
+#   4. the records are put back from the manifest once Atlas allows writes again (every minute until it does), and the
+#      manifest is removed only when every record is back.
+# Until step 4 finishes, files are served from the manifest, and a restart reloads it from the bucket.
+
+MANIFEST_KEY = "markhub/records/files-manifest.json"
+_manifest: Dict[str, dict] = {}
+_state: Dict[str, object] = {"checked": False, "phase": None, "error": None}
+_lock = asyncio.Lock()
+
+
+def _db_full(exc: BaseException) -> bool:
+    return getattr(exc, "code", None) == 8000 or "space quota" in str(exc)
+
+
+def pending_record(file_id: str) -> Optional[dict]:
+    """A file record waiting to be put back after a rescue (served meanwhile)."""
+    return _manifest.get(file_id)
+
+
+async def rescue() -> dict:
+    async with _lock:
+        cfg = await config(with_secret=True)
+        if not cfg["ready"]:
+            return {"ok": False, "error": "File storage is not connected"}
+        db = database.db
+        records = []
+        _state.update(phase="copying", error=None)
+        async for meta in db.files.find({}, {"_id": 0, "data": 0}):
+            rec = dict(meta)
+            key = rec.get("key") or key_for(rec)
+            size = await head(cfg, key)
+            if size != rec.get("size"):
+                full = await db.files.find_one({"id": rec["id"]}, {"_id": 0, "data": 1})
+                data = bytes(full["data"]) if full and full.get("data") is not None else None
+                if data is None or hashlib.sha256(data).hexdigest() != rec.get("sha256"):
+                    _state.update(phase=None, error=f"file {rec.get('name')} could not be checked; nothing was removed")
+                    logger.error("rescue stopped: %s", _state["error"])
+                    return {"ok": False, "error": _state["error"]}
+                await put(cfg, key, data, rec["content_type"])
+                if await head(cfg, key) != len(data):
+                    _state.update(phase=None, error=f"file {rec.get('name')} didn't arrive whole; nothing was removed")
+                    return {"ok": False, "error": _state["error"]}
+                del data
+            rec.update(store="s3", key=key)
+            rec.setdefault("moved_at", datetime.now(timezone.utc).isoformat())
+            records.append(rec)
+        body = json.dumps({"version": 1, "created_at": datetime.now(timezone.utc).isoformat(), "records": records}, default=str).encode()
+        await put(cfg, MANIFEST_KEY, body, "application/json")
+        back = json.loads(await get(cfg, MANIFEST_KEY))
+        if len(back.get("records", [])) != len(records):
+            _state.update(phase=None, error="the saved file list didn't read back whole; nothing was removed")
+            return {"ok": False, "error": _state["error"]}
+        _manifest.clear()
+        _manifest.update({r["id"]: r for r in records})
+        await db.files.drop()
+        _state.update(phase="restoring", checked=True)
+        logger.warning("files collection dropped after moving %d files to file storage; records are put back when writes are allowed",
+                       len(records))
+    restored = await restore()
+    return {"ok": True, "files": len(records), "restored": restored}
+
+
+async def restore() -> bool:
+    """Put file records back from the manifest. True once all are back (or there was nothing to do)."""
+    if not _state["checked"]:  # after a restart: is a rescue half-done?
+        cfg = await config(with_secret=True)
+        if not cfg["ready"]:
+            return True
+        try:
+            r = await _request(cfg, "GET", MANIFEST_KEY, timeout=60)
+            if r.status_code == 200:
+                _manifest.update({x["id"]: x for x in json.loads(r.content).get("records", [])})
+                _state["phase"] = "restoring"
+        except Exception:  # noqa: BLE001  try again next minute
+            return False
+        _state["checked"] = True
+    if not _manifest:
+        return True
+    db = database.db
+    try:
+        have = {d["id"] async for d in db.files.find({"id": {"$in": list(_manifest)}}, {"_id": 0, "id": 1})}
+        todo = [dict(r) for i, r in _manifest.items() if i not in have]
+        if todo:
+            await db.files.insert_many(todo, ordered=False)
+        await db.files.create_index("id", unique=True)
+        await db.files.create_index("sha256")
+        have = {d["id"] async for d in db.files.find({"id": {"$in": list(_manifest)}}, {"_id": 0, "id": 1})}
+    except Exception as exc:  # noqa: BLE001
+        if not _db_full(exc):
+            logger.warning("putting file records back failed: %s", exc)
+        return False
+    if len(have) < len(_manifest):
+        return False
+    cfg = await config(with_secret=True)
+    try:
+        await delete(cfg, MANIFEST_KEY)
+    except Exception:  # noqa: BLE001  harmless: the next start finds every record present
+        pass
+    logger.info("all %d file records are back in the database", len(_manifest))
+    _manifest.clear()
+    _state.update(phase=None)
+    return True
+
+
+def rescue_state() -> dict:
+    return {"phase": _state["phase"], "waiting": len(_manifest), "error": _state["error"]}

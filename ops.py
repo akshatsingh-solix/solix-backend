@@ -469,7 +469,8 @@ async def background_loop() -> None:
             logger.exception("CRM import resume failed")
         try:  # move uploaded files out of the database into file storage, when connected (filestore.py)
             import filestore
-            await filestore.offload(limit=25)
+            if await filestore.restore():  # first finish putting records back after a rescue
+                await filestore.offload(limit=25)
         except Exception:  # noqa: BLE001
             logger.exception("moving files to file storage failed")
         if n % 60 == 30:

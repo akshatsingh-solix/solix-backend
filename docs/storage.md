@@ -69,6 +69,18 @@ of each file in MongoDB.
 * **Email attachments** are read from wherever the file is.
 * Keep the bucket **private**. MarkHub signs every link.
 
+**When Atlas is already blocking writes.** Moving a file normally ends with an update that removes its database copy,
+and a full Atlas plan refuses updates. So when that happens MarkHub moves all files at once, each step checked before
+the next: every file is copied to the bucket and its size checked; the list of file records is saved in the bucket
+(`markhub/records/files-manifest.json`) and read back; then the files collection is dropped, which Atlas still allows
+and which frees the space. The records are put back from the list every minute until Atlas allows writes again, and
+the list is removed only when all are back. Meanwhile files are served from the list, and a restart reloads it. If any
+file can't be checked, nothing is removed.
+
+**Every database counts.** Atlas measures the whole cluster against the plan. Settings → Database storage shows other
+databases on the cluster (old copies, test databases) with their size; the owner can delete one by typing its name.
+MarkHub's own database can't be deleted there.
+
 **Backblaze B2, step by step (free, no card):**
 
 1. Sign up at backblaze.com → B2 Cloud Storage (email and password only).

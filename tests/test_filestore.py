@@ -193,3 +193,84 @@ def test_backblaze_endpoint_pasted_without_https(app, bucket):
     cfg = r.json()["config"]
     assert cfg["endpoint"] == "https://s3.us-west-004.backblazeb2.com" and cfg["region"] == "us-west-004" and cfg["ready"]
     assert client.post("/api/admin/storage/files/test").json()["ok"]
+
+
+class Blocked(Exception):
+    code = 8000
+
+
+def test_rescue_when_atlas_blocks_writes(app, bucket, monkeypatch):
+    """Writes refused: every file is copied and checked, the list is saved in the bucket, the collection is dropped,
+    files keep being served, and the records come back once writes are allowed."""
+    client, db = app
+    import content
+    run(db.files.drop())
+    fs._manifest.clear(); fs._state.update(checked=True, phase=None, error=None)
+    run(db.settings.delete_one({"key": "filestore"}))  # not connected yet: uploads land in the database
+    stored = [run(content.store_file(pdf(5000 + i), f"r{i}.pdf", "admin@example.com")) for i in range(3)]  # before connecting: in the DB
+    img = run(content.store_file(b"\x89PNG\r\n\x1a\n" + b"q" * 300, "r.png", "admin@example.com"))
+    connect(client)
+    cls = type(db.files)
+    real_update, real_insert = cls.update_one, cls.insert_many
+    blocked = {"on": True}
+
+    async def update_one(self, *a, **k):
+        if blocked["on"] and self.name == "files":
+            raise Blocked("you are over your space quota")
+        return await real_update(self, *a, **k)
+
+    async def insert_many(self, *a, **k):
+        if blocked["on"] and self.name == "files":
+            raise Blocked("you are over your space quota")
+        return await real_insert(self, *a, **k)
+    monkeypatch.setattr(cls, "update_one", update_one)
+    monkeypatch.setattr(cls, "insert_many", insert_many)
+
+    out = run(fs.offload(limit=25))
+    assert out["rescue"]["ok"] and out["rescue"]["files"] == 4 and out["rescue"]["restored"] is False
+    assert run(db.files.count_documents({})) == 0  # space freed
+    assert fs.MANIFEST_KEY in bucket.objects and len(fs._manifest) == 4
+    for f in stored:
+        assert bucket.objects[fs.key_for(f)] == pdf(5000 + stored.index(f))
+    # still served while waiting
+    r = client.get(f"/api/files/{img['id']}/r.png", follow_redirects=False)
+    assert r.status_code == 302
+    assert fs.rescue_state()["phase"] == "restoring" and fs.rescue_state()["waiting"] == 4
+
+    # after a restart: the manifest is read back from the bucket
+    fs._manifest.clear(); fs._state.update(checked=False, phase=None)
+    assert run(fs.restore()) is False and len(fs._manifest) == 4
+    blocked["on"] = False
+    assert run(fs.restore()) is True
+    assert run(db.files.count_documents({"store": "s3", "data": {"$exists": False}})) == 4
+    assert fs.MANIFEST_KEY not in bucket.objects and not fs._manifest
+    assert client.get(f"/api/files/{img['id']}/r.png", follow_redirects=False).status_code == 302
+
+
+def test_rescue_removes_nothing_when_a_file_cannot_be_checked(app, bucket):
+    client, db = app
+    import content
+    run(db.files.drop())
+    fs._manifest.clear(); fs._state.update(checked=True, phase=None, error=None)
+    run(db.settings.delete_one({"key": "filestore"}))
+    f = run(content.store_file(pdf(9100), "bad.pdf", "admin@example.com"))
+    run(db.files.update_one({"id": f["id"]}, {"$set": {"sha256": "1" * 64}}))
+    connect(client)
+    out = run(fs.rescue())
+    assert not out["ok"] and run(db.files.count_documents({})) == 1 and fs.MANIFEST_KEY not in bucket.objects
+
+
+def test_storage_counts_every_database_and_reports_blocked_writes(app, monkeypatch):
+    client, db = app
+    import storage
+
+    async def dbs():
+        return [{"name": db.name, "used_bytes": 30 * storage.MB, "mb": 30.0, "current": True},
+                {"name": "old_copy", "used_bytes": 200 * storage.MB, "mb": 200.0, "current": False}]
+    monkeypatch.setattr(storage, "databases", dbs)
+    storage._cache["value"] = None
+    body = client.get("/api/admin/storage").json()
+    assert body["usage"]["other_databases_mb"] == 200.0 and body["usage"]["used_mb"] >= 200 and body["writes_blocked"] is False
+    assert client.post("/api/admin/storage/databases/delete", json={"name": db.name, "confirm": db.name}).status_code == 422
+    assert client.post("/api/admin/storage/databases/delete", json={"name": "old_copy", "confirm": "nope"}).status_code == 422
+    assert client.post("/api/admin/storage/databases/delete", json={"name": "admin", "confirm": "admin"}).status_code == 422
