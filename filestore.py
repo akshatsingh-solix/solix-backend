@@ -21,6 +21,7 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 from datetime import datetime, timezone
 from typing import Dict, Optional, Tuple
 from urllib.parse import quote, urlparse
@@ -93,10 +94,11 @@ async def config(with_secret: bool = False) -> dict:
     out = {
         "endpoint": (doc.get("endpoint") or os.environ.get("FILES_S3_ENDPOINT") or "").rstrip("/"),
         "bucket": doc.get("bucket") or os.environ.get("FILES_S3_BUCKET") or "",
-        "region": doc.get("region") or os.environ.get("FILES_S3_REGION") or "auto",
+        "region": (doc.get("region") or os.environ.get("FILES_S3_REGION") or "").strip(),
         "access_key": doc.get("access_key") or os.environ.get("FILES_S3_ACCESS_KEY") or "",
         "enabled": doc.get("enabled", True),
     }
+    out["region"] = region_for(out["endpoint"], out["region"])
     secret = crm_sync._decrypt(doc.get("secret_enc")) or os.environ.get("FILES_S3_SECRET") or ""
     out["has_secret"] = bool(secret)
     out["ready"] = bool(out["enabled"] and out["endpoint"] and out["bucket"] and out["access_key"] and secret)
@@ -105,10 +107,24 @@ async def config(with_secret: bool = False) -> dict:
     return out
 
 
+_REGION_IN_HOST = re.compile(r"^s3[.-]([a-z0-9-]+)\.(?:backblazeb2\.com|amazonaws\.com|wasabisys\.com)$")
+
+
+def region_for(endpoint: str, region: str) -> str:
+    """The signing region. Backblaze B2, Amazon S3 and Wasabi put it in the address (s3.us-west-004.backblazeb2.com),
+    so a blank or "auto" region is read from there. Cloudflare R2 uses "auto"."""
+    if region and region.lower() != "auto":
+        return region
+    m = _REGION_IN_HOST.match(urlparse(endpoint).netloc.lower()) if endpoint else None
+    return m.group(1) if m else (region or "auto")
+
+
 def _addr(cfg: dict, key: str) -> Tuple[str, str, str]:
-    """(url, host, canonical uri) for a key, path-style: {endpoint}/{bucket}/{key}."""
+    """(url, host, canonical uri) for a key, path-style: {endpoint}/{bucket}/{key}. The endpoint may carry a path
+    (Supabase: https://<project>.supabase.co/storage/v1/s3)."""
     u = urlparse(cfg["endpoint"])
-    uri = "/" + _q(cfg["bucket"]) + "/" + _q(key, safe="-_.~/")
+    base = u.path.rstrip("/")
+    uri = base + "/" + _q(cfg["bucket"]) + "/" + _q(key, safe="-_.~/")
     return f"{u.scheme}://{u.netloc}{uri}", u.netloc, uri
 
 
@@ -234,6 +250,24 @@ async def status() -> dict:
             "in_storage": b.get("n", 0), "in_storage_mb": round((b.get("size") or 0) / 1024 / 1024, 1)}
 
 
+_HINTS = {
+    "InvalidAccessKeyId": "The access key ID is not recognised. Copy the key ID again (Backblaze: keyID).",
+    "SignatureDoesNotMatch": "The secret doesn't match the access key. Paste the secret again (Backblaze: applicationKey).",
+    "NoSuchBucket": "No bucket with that name at this endpoint. Check the bucket name and the endpoint's region.",
+    "AccessDenied": "The key can't write to this bucket. Give it read and write access to the bucket.",
+    "AuthorizationHeaderMalformed": "The region doesn't match the endpoint. Leave Region blank for Backblaze, or use the region in the endpoint.",
+}
+
+
+def _plain(err: str) -> str:
+    for code, hint in _HINTS.items():
+        if code in err:
+            return hint
+    if "ConnectError" in err or "Name or service not known" in err or "nodename" in err:
+        return "Couldn't reach the endpoint. Check the address (it starts with https://)."
+    return err[:300]
+
+
 async def test_connection(cfg: dict) -> dict:
     """Write, read back and delete a small file."""
     key = "markhub/files/_connection-test.txt"
@@ -243,5 +277,5 @@ async def test_connection(cfg: dict) -> dict:
         back = await get(cfg, key)
         await delete(cfg, key)
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc)[:300]}
+        return {"ok": False, "error": _plain(str(exc))}
     return {"ok": back == body, "error": None if back == body else "The file read back differs"}

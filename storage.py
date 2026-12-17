@@ -347,6 +347,8 @@ async def put_files(body: FileStoreIn, user: dict = Depends(get_current_admin)):
     changes = {k: (v.strip() if isinstance(v, str) else v) for k, v in body.model_dump().items() if v is not None and k != "secret"}
     if changes.get("endpoint"):
         changes["endpoint"] = changes["endpoint"].rstrip("/")
+        if "://" not in changes["endpoint"]:  # Backblaze shows the endpoint without https://
+            changes["endpoint"] = "https://" + changes["endpoint"]
         if not changes["endpoint"].startswith("https://"):
             raise HTTPException(status_code=422, detail="The endpoint must start with https://")
     if body.secret:
