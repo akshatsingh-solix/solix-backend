@@ -163,3 +163,33 @@ def test_connection_test_and_owner_only(app, bucket):
     other.headers.update({"Authorization": f"Bearer {tok}"})
     assert other.get("/api/admin/storage/files").status_code == 404
     assert other.put("/api/admin/storage/files", json={"bucket": "x"}).status_code == 404
+
+
+def test_region_comes_from_the_address_for_backblaze_and_s3():
+    assert fs.region_for("https://s3.us-west-004.backblazeb2.com", "") == "us-west-004"
+    assert fs.region_for("https://s3.eu-central-003.backblazeb2.com", "auto") == "eu-central-003"
+    assert fs.region_for("https://s3.ap-south-1.amazonaws.com", "") == "ap-south-1"
+    assert fs.region_for("https://acct.r2.cloudflarestorage.com", "") == "auto"
+    assert fs.region_for("https://s3.us-west-004.backblazeb2.com", "us-east-1") == "us-east-1"  # typed in: kept
+
+
+def test_endpoint_with_a_path_is_kept_for_supabase():
+    cfg = {"endpoint": "https://proj.supabase.co/storage/v1/s3", "bucket": "markhub", "access_key": "AK", "secret": "S", "region": "ap-south-1"}
+    url, host, uri = fs._addr(cfg, "markhub/files/ab/abc")
+    assert host == "proj.supabase.co" and uri == "/storage/v1/s3/markhub/markhub/files/ab/abc" and url == "https://" + host + uri
+    link = fs.signed_url(cfg, "markhub/files/ab/abc", filename="a.pdf", content_type="application/pdf")
+    assert link.startswith("https://proj.supabase.co/storage/v1/s3/markhub/") and "X-Amz-Credential=AK%2F" in link and "%2Fap-south-1%2Fs3%2F" in link
+
+
+def test_connection_errors_in_plain_words():
+    assert "secret" in fs._plain("storage refused the upload (403): <Code>SignatureDoesNotMatch</Code>")
+    assert "bucket" in fs._plain("<Code>NoSuchBucket</Code>").lower()
+
+
+def test_backblaze_endpoint_pasted_without_https(app, bucket):
+    client, db = app
+    r = client.put("/api/admin/storage/files", json={"endpoint": "s3.us-west-004.backblazeb2.com", "bucket": "solix-files", "access_key": "004keyid",
+                                                     "secret": "made-up-application-key", "region": ""})
+    cfg = r.json()["config"]
+    assert cfg["endpoint"] == "https://s3.us-west-004.backblazeb2.com" and cfg["region"] == "us-west-004" and cfg["ready"]
+    assert client.post("/api/admin/storage/files/test").json()["ok"]

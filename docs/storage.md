@@ -54,7 +54,8 @@ Uploaded files (PDFs, images, documents, and the ones copied from solix.com) too
 belong in file storage built for them, so MarkHub keeps them in an S3-compatible bucket and keeps only a small record
 of each file in MongoDB.
 
-* **Which storage:** Cloudflare R2 (free up to 10 GB, no download charges) or Amazon S3. Any S3-compatible service works.
+* **Which storage:** Backblaze B2 (free up to 10 GB, no card needed), Supabase Storage (free up to 1 GB, no card), Cloudflare R2
+  or Amazon S3. Any S3-compatible service works.
 * **Connect it:** Settings → Database storage → File storage. Enter the endpoint, bucket, access key and secret, then
   **Test**. The secret is stored encrypted and never shown again. Or set `FILES_S3_ENDPOINT`, `FILES_S3_BUCKET`,
   `FILES_S3_REGION`, `FILES_S3_ACCESS_KEY` and `FILES_S3_SECRET` on the server.
@@ -67,6 +68,21 @@ of each file in MongoDB.
   when live and not gated, or with a signed link), then sends the browser to a signed bucket link that lasts an hour.
 * **Email attachments** are read from wherever the file is.
 * Keep the bucket **private**. MarkHub signs every link.
+
+**Backblaze B2, step by step (free, no card):**
+
+1. Sign up at backblaze.com → B2 Cloud Storage (email and password only).
+2. Buckets → **Create a Bucket**: a unique name (for example `solix-markhub-files`), Files in Bucket **Private**,
+   Default Encryption on. Copy the bucket's **Endpoint** (for example `s3.us-west-004.backblazeb2.com`).
+3. Application Keys → **Add a New Application Key**: allow access to that bucket only, type **Read and Write**.
+   Copy the **keyID** and the **applicationKey**. The applicationKey is shown once.
+4. MarkHub → Settings → Database storage → File storage: Endpoint `https://` + the endpoint, the bucket name, Access
+   key ID = keyID, Secret = applicationKey. Leave Region blank (read from the endpoint). Save, then Test.
+
+Free use covers 10 GB stored and downloads up to three times that each month, far more than MarkHub's files need.
+
+**Supabase Storage (free, no card, 1 GB):** create a project → Storage → New bucket (private) → Storage settings →
+S3 connection: copy the endpoint (`https://<project>.supabase.co/storage/v1/s3`) and region, and create an access key.
 
 Cloudflare R2, step by step: Cloudflare dashboard → R2 → Create bucket (for example `markhub-files`) → Manage R2 API
 tokens → Create API token with *Object Read & Write* on that bucket. Copy the Access Key ID, the Secret Access Key and
