@@ -17,6 +17,13 @@ rows are logged as movement, and rows that disappear are marked removed (and res
 
 Large files upload in chunks with retries (default limit `CRM_MAX_UPLOAD_MB`, 300 MB).
 
+Imports run one at a time, companies first, then contacts, then deals, whatever order the files were uploaded in.
+Linking runs once, after the last file. Each import saves a checkpoint after every 500 rows, and the file is also
+kept (compressed) in the database, because a restart or deploy wipes the server's disk. If the server restarts mid-import, the import is
+shown as *Stopped: server restarted* and continues from its checkpoint within a few minutes, or straight away
+with **Resume**. **Stop** ends a running import; rows already in are kept. Rebuild links also runs in the
+background and shows in the same list.
+
 ## Live connection (when the Digiprise API is ready)
 
 Settings → **Digiprise connection** (owner only unless delegated):
