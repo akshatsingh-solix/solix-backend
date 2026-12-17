@@ -231,6 +231,8 @@ import core  # noqa: E402 - the owner's core controls
 app.include_router(crm_sync.router)  # before crm.router: /crm/connection must not match /crm/{...}
 app.include_router(crm_sync.public)
 app.include_router(crm.router)
+import storage  # noqa: E402
+app.include_router(storage.router)
 app.include_router(core.router)
 
 # Innermost first: readable JSON errors, then idempotent writes (resilience.py). Both sit inside CORS, so the
@@ -409,6 +411,7 @@ async def on_startup():
     if os.environ.get("OPS_LOOP", "1") != "0":
         await _step("resume migrations", resume_interrupted())  # website migration jobs cut short by a restart
         asyncio.create_task(crm.resume_imports())  # CRM imports cut short by a restart
+        asyncio.create_task(storage.startup_tasks())  # one-time CRM clean-up, then storage clean-up
         asyncio.create_task(_rescore_loop())
         import site_knowledge
         if site_knowledge.sites():  # Sol learns www.solix.com (SOL_WORDPRESS_SITES); daily, after a warm-up

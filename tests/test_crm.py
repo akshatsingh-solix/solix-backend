@@ -39,7 +39,7 @@ COMPANIES = [
     {"Company name": "Acme Holdings Inc.", "Company domain name": "acme.com", "Company owner": "Pat Rep", "Country/Region": "United States",
      "Industry": "Banking", "Annual Revenue": "1200", "Type": "Customer"},
     {"Company name": "Globex", "Company domain name": "globex.io", "Country/Region": "UK", "Industry": "Retail"},
-    {"Company name": "Acme Holdings", "Company domain name": "acme.com", "Phone Number": "+1 555"},  # same company again: fills blanks only
+    {"Company name": "Acme Holdings", "Company domain name": "acme.com", "Number of Employees": "5000"},  # same company again: fills blanks only
     {"Company name": "Initech", "Company domain name": "", "Country/Region": "India"},
 ]
 CONTACTS = [
@@ -106,7 +106,8 @@ def test_close_date_wins_over_migration_stamp():
 def test_import_links_deals_companies_and_contacts(app):
     _, db = app
     acme = run(db.crm_companies.find_one({"domain": "acme.com"}, {"_id": 0}))
-    assert acme["phone"] == "+1 555" and acme["industry"] == "Banking"  # merged, nothing lost
+    assert acme["employees"] == 5000 and acme["industry"] == "Banking"  # merged, nothing lost
+    assert "phone" not in acme and "description" not in acme and "extra" not in acme  # not kept: MarkHub doesn't use them
     deals = run(db.crm_deals.find({"company_id": acme["id"]}, {"_id": 0}).to_list(10))
     assert {d["name"] for d in deals} == {"Acme archive", "Acme retire"}
     jane = run(db.crm_contacts.find_one({"email": "jane@acme.com"}, {"_id": 0}))

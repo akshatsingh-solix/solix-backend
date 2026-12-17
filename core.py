@@ -60,6 +60,11 @@ CONTROLS: Dict[str, dict] = {
         "covers": "Outbound compliance settings (blocked countries, gates, caps), signal-weight learning switches",
         "rules": [("PUT", r"^/api/admin/compliance/settings"), ("PUT", r"^/api/admin/outbound/learn/settings")],
     },
+    "storage": {
+        "label": "Database storage",
+        "covers": "Storage limit and target, automatic clean-up, deleting all CRM data",
+        "rules": [("*", r"^/api/admin/storage")],
+    },
     "data_admin": {
         "label": "Bulk data changes",
         "covers": "Radar bulk import and re-run, website migration, internal-traffic rules",

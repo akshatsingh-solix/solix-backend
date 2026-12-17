@@ -88,6 +88,8 @@ fully with just MongoDB configured.
   deal and revenue movement by product and rep, comparisons and reports. Guide: [`docs/crm.md`](docs/crm.md).
 - **Core controls** (Settings, owner only): integrations, the Digiprise connection, CRM data, access, AI tools,
   live sending and bulk data stay with the owner (`OWNER_EMAILS`) unless delegated. See [`docs/access-control.md`](docs/access-control.md).
+- **Storage** (Settings → Storage, owner only): keeps the database under 55% of its plan by clearing old logs,
+  caches and raw events; large imports are checked first. See [`docs/storage.md`](docs/storage.md).
 - Daily job: `.github/workflows/radar-daily.yml` (needs the `MONGO_URL` and
   `DB_NAME` secrets). Full method: [`docs/radar-echolocate.md`](docs/radar-echolocate.md).
 

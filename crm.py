@@ -193,9 +193,21 @@ _BLANK = (None, "", [], {})
 _NOT_STORED_WHEN_BLANK_EXEMPT = ("id", "match_key", "in_source")
 
 
-def _compact(doc: dict) -> dict:
-    """Leave blank fields out: old Digiprise records have many, and the database's storage is limited."""
-    return {k: v for k, v in doc.items() if k in _NOT_STORED_WHEN_BLANK_EXEMPT or not (v is None or (isinstance(v, (str, list, dict)) and not v))}
+# Fields of the export MarkHub doesn't use. They stay in Digiprise; storing them would fill the database (storage.py).
+NOT_STORED = {
+    "company": {"extra", "description", "first_seen_at", "synced_at", "import_id", "source", "record_source", "last_modified", "time_zone",
+                "buying_role_contacts", "website", "city", "zip", "phone", "contact_count_source", "open_deals_source", "health_notes"},
+    "contact": {"extra", "first_seen_at", "synced_at", "import_id", "source", "record_source", "first_name", "middle_name", "company_open_opportunities",
+                "company_owner", "company_linkedin", "company_revenue", "company_hq", "mobile", "phone", "message", "city", "zip", "bounce_reason",
+                "last_modified"},
+    "deal": {"extra"},
+}
+
+
+def _compact(doc: dict, obj: Optional[str] = None) -> dict:
+    """Leave blank fields, and fields MarkHub doesn't use, out: the database's storage is limited."""
+    drop = NOT_STORED.get(obj or "", set())
+    return {k: v for k, v in doc.items() if k not in drop and (k in _NOT_STORED_WHEN_BLANK_EXEMPT or not (v is None or (isinstance(v, (str, list, dict)) and not v)))}
 
 
 def db_full(exc: BaseException) -> bool:
@@ -262,19 +274,20 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                             doc[k] = v
                 doc["id"] = old["id"]
                 doc["first_seen_at"] = old.get("first_seen_at") or sync_at
-                changed = any(old.get(k) != doc.get(k) and (old.get(k) or doc.get(k)) for k in doc if k not in ("synced_at", "import_id", "extra"))
+                skip = {"synced_at", "import_id", "extra", "first_seen_at"} | NOT_STORED.get(obj, set())
+                changed = any(old.get(k) != doc.get(k) and (old.get(k) or doc.get(k)) for k in doc if k not in skip)
                 counts["updated" if changed else "unchanged"] += 1
                 if changed or not old.get("in_source", True):
-                    sets = _compact(doc)
-                    gone = {k: "" for k in doc if k not in sets and k in old}  # only fields this import owns, now blank
+                    sets = _compact(doc, obj)
+                    gone = {k: "" for k in doc if k not in sets and k in old}  # only fields this import owns, now blank or not kept
                     ops_.append(UpdateOne({"id": old["id"]}, {"$set": sets, **({"$unset": gone} if gone else {})}))
-                else:  # nothing changed: only mark it seen
+                elif obj == "deal":  # nothing changed: mark it seen (deal removal and change dates rely on it)
                     ops_.append(UpdateOne({"id": old["id"]}, {"$set": {"synced_at": sync_at, "import_id": import_id, "in_source": True}}))
             else:
                 doc["id"] = _id()
                 doc["first_seen_at"] = sync_at
                 counts["added"] += 1
-                ops_.append(UpdateOne({"match_key": doc["match_key"]}, {"$setOnInsert": {"id": doc["id"]}, "$set": {k: v for k, v in _compact(doc).items() if k != "id"}},
+                ops_.append(UpdateOne({"match_key": doc["match_key"]}, {"$setOnInsert": {"id": doc["id"]}, "$set": {k: v for k, v in _compact(doc, obj).items() if k != "id"}},
                                       upsert=True))
                 if obj == "deal":
                     events.extend(derived_events(doc, source, import_id, sync_at))
@@ -296,9 +309,9 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                 await ops.breathe()
             return
         counts["read"] = read
-        if not fixed_mapping and not headers.issuperset(row.keys()):
+        if not fixed_mapping and not headers.issuperset(k for k in row.keys() if k):
             # API records leave empty fields out, so a later record can bring a field the first one lacked.
-            headers.update(row.keys())
+            headers.update(k for k in row.keys() if k)  # a row with more cells than headers has a None key
             mapping = cm.build_mapping(obj, sorted(headers), cfg["mapping"].get(obj))
         try:
             base, extra = cm.read_row(obj, row, mapping, keep_extra=_SKIP_EXTRA[obj])
@@ -504,9 +517,11 @@ async def rollup_companies() -> int:
         a["open_deals"] = sorted(a["open_deals"], key=lambda x: -(x["order"]))[:5]
         a["open_amount"], a["won_amount"] = round(a["open_amount"], 2), round(a["won_amount"], 2)
         a["is_customer"] = bool(a["won_deal_count"] or c.get("is_customer_source"))
-        if any(c.get(k) != a.get(k) for k in ("deal_count", "open_amount", "won_amount", "open_deal_count", "won_deal_count", "last_closed_on", "is_customer",
-                                                "lost_deal_count")) or a["open_deal_count"]:
-            ops_.append(UpdateOne({"id": c["id"]}, {"$set": a}))
+        if any((c.get(k) or None) != (a.get(k) or None) for k in ("deal_count", "open_amount", "won_amount", "open_deal_count", "won_deal_count",
+                                                                  "last_closed_on", "is_customer", "lost_deal_count")) or a["open_deal_count"]:
+            sets = {k: v for k, v in a.items() if v not in (None, 0, 0.0, [], False)}  # a company without deals stores none of these
+            gone = {k: "" for k in a if k not in sets}
+            ops_.append(UpdateOne({"id": c["id"]}, {"$set": sets, "$unset": gone} if sets and gone else ({"$set": sets} if sets else {"$unset": gone})))
         if len(ops_) >= 1000:
             await db.crm_companies.bulk_write(ops_, ordered=False)
             ops_ = []
@@ -1304,6 +1319,8 @@ async def _run_rows(job: dict) -> None:
     start = {k: v for k, v in (job.get("counts") or {}).items() if isinstance(v, int)} if skip else {}
 
     async def progress(counts: dict, read: int):
+        import storage
+        await storage.check_ceiling()  # pause before the database gets near full
         cur = await db.crm_imports.find_one_and_update(
             {"id": import_id}, {"$set": {"counts": counts, "rows_done": read, "heartbeat_at": now_iso()}}, projection={"_id": 0, "status": 1})
         if (cur or {}).get("status") == "cancelled":
@@ -1362,6 +1379,12 @@ async def work() -> None:
                 except _Cancelled:
                     await _drop_upload(job["upload_id"])
                 except Exception as exc:  # noqa: BLE001
+                    import storage
+                    if isinstance(exc, storage.StorageFull):
+                        logger.warning("CRM import %s paused: %s", job["id"], exc)
+                        await _db().crm_imports.update_one({"id": job["id"]}, {"$set": {"status": "failed", "finished_at": now_iso(), "db_full": True,
+                            "error": f"Paused to keep the database safe. {exc} Free space in Settings → Storage, or raise the plan, then press Resume."}})
+                        return
                     full = db_full(exc)
                     logger.error("CRM import %s stopped: the database is full", job["id"]) if full else logger.exception("CRM import %s failed", job["id"])
                     try:
@@ -1893,6 +1916,12 @@ async def start_import(upload_id: str, body: ImportIn, user: dict = Depends(get_
     if not os.path.exists(path):
         raise HTTPException(status_code=404, detail="Upload not found: start again")
     up = await _db().crm_uploads.find_one({"id": upload_id}, {"_id": 0}) or {}
+    import storage
+    room = await storage.room_for(body.object, int(up.get("rows") or 0))
+    if not room["ok"]:
+        raise HTTPException(status_code=507, detail=(
+            f"Not enough room: this file needs about {room['need_mb']} MB and the database would reach {room['pct_after']}% of its "
+            f"{room['limit_mb']} MB plan (the ceiling is {room['ceiling_pct']}%). Free space in Settings → Storage, or raise the plan."))
     if body.mapping and body.save_mapping:
         cfg = await settings()
         mapping = dict(cfg["mapping"])
