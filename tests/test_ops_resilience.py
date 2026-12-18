@@ -134,3 +134,39 @@ def test_breathe_lets_requests_in_during_a_long_loop():
         await t
         return waited
     assert run(main()) < 0.2  # answered within about one slice, not after the whole job
+
+
+def test_a_stuck_start_up_never_keeps_the_api_from_answering(monkeypatch):
+    """Render fails a deploy whose health check (/api/) doesn't answer: a slow or stuck start-up step must not hold it."""
+    import asyncio
+    import time
+
+    from fastapi.testclient import TestClient
+
+    import server
+
+    async def stuck():
+        await server._step("stuck step", asyncio.sleep(3600))
+
+    monkeypatch.setattr(server, "on_startup", stuck)
+    monkeypatch.setattr(server, "STARTUP_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(server, "STARTUP_STEP_SECONDS", 0.1)
+    monkeypatch.setattr(server, "shutdown_db_client", lambda: asyncio.sleep(0))
+    t = time.monotonic()
+    with TestClient(server.app) as c:
+        assert c.get("/api/").status_code == 200
+    assert time.monotonic() - t < 5
+
+
+def test_a_start_up_step_over_its_time_is_stopped_and_start_up_goes_on(monkeypatch):
+    import asyncio
+
+    import server
+
+    monkeypatch.setattr(server, "STARTUP_STEP_SECONDS", 0.05)
+    loop = asyncio.new_event_loop()
+    try:
+        assert loop.run_until_complete(server._step("slow", asyncio.sleep(10))) is None
+        assert loop.run_until_complete(server._step("quick", asyncio.sleep(0, result="ok"))) == "ok"
+    finally:
+        loop.close()

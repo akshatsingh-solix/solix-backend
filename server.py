@@ -46,10 +46,21 @@ from contextlib import asynccontextmanager  # noqa: E402
 @asynccontextmanager
 async def _lifespan(_app):
     """Start-up and shutdown (FastAPI's lifespan; on_event is deprecated). The functions are defined further down."""
-    await on_startup()
+    # Render (and any load balancer) only sends traffic once /api/ answers, and nothing answers until this returns.
+    # So start-up gets STARTUP_WAIT_SECONDS: whatever is still running then (an index build on a large collection, a
+    # slow database) finishes in the background while the API serves, instead of failing the deploy's health check.
+    boot = asyncio.create_task(on_startup())
+    try:
+        await asyncio.wait_for(asyncio.shield(boot), STARTUP_WAIT_SECONDS)
+    except asyncio.TimeoutError:
+        logger.warning("Start-up still running after %ss; serving requests while it finishes", STARTUP_WAIT_SECONDS)
+    except Exception:  # noqa: BLE001 - steps log their own failures; the API still starts
+        logger.exception("Start-up failed; serving requests anyway")
     try:
         yield
     finally:
+        if not boot.done():
+            boot.cancel()
         await shutdown_db_client()
 
 
@@ -324,11 +335,23 @@ app.add_middleware(
 )
 
 
+STARTUP_WAIT_SECONDS = float(os.environ.get("STARTUP_WAIT_SECONDS", "20"))
+STARTUP_STEP_SECONDS = float(os.environ.get("STARTUP_STEP_SECONDS", "120"))
+
+
 async def _step(name: str, coro):
     """One start-up step. A failure is logged and start-up goes on: a full database (Atlas refuses every write when
     the plan's storage is used up) or a slow index must never keep the API, and the website with it, from starting."""
+    import time
+    t0 = time.monotonic()
     try:
-        return await coro
+        out = await asyncio.wait_for(coro, STARTUP_STEP_SECONDS)
+        took = time.monotonic() - t0
+        (logger.warning if took > 5 else logger.info)("Start-up step %s took %.1fs", name, took)
+        return out
+    except asyncio.TimeoutError:
+        logger.error("Start-up step %s took over %ss and was stopped; carrying on", name, STARTUP_STEP_SECONDS)
+        return None
     except Exception as exc:  # noqa: BLE001
         if getattr(exc, "code", None) == 8000 or "space quota" in str(exc):
             logger.error("Start-up step %s skipped: the database is full (no writes allowed). Free space or raise the plan.", name)
