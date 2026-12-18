@@ -104,7 +104,8 @@ def test_owner_only_and_crm_data_can_be_deleted(app, monkeypatch):
     assert TestClient(server.app).get("/api/admin/storage").status_code == 401  # signed out
 
 
-def test_one_time_crm_clean_up_runs_once(app, monkeypatch):
+def test_start_up_never_deletes_crm_data(app, monkeypatch):
+    # The one-time purge of 17 Dec 2026 is gone: a restart keeps every CRM record, marker or not (spec §6).
     _, db = app
     fake_usage(monkeypatch, [40])
 
@@ -112,35 +113,28 @@ def test_one_time_crm_clean_up_runs_once(app, monkeypatch):
         return None
     monkeypatch.setattr(storage.asyncio, "sleep", no_wait)
     run(db.settings.delete_one({"key": "storage_migrations"}))
-    run(db.crm_companies.insert_one({"id": "co1", "name": "Old import"}))
+    run(db.crm_companies.insert_one({"id": "co1", "name": "Kept import"}))
     run(storage.startup_tasks())
-    assert not run(db.crm_companies.count_documents({}))
-    run(db.crm_companies.insert_one({"id": "co2", "name": "New import"}))
     run(storage.startup_tasks())
-    assert run(db.crm_companies.count_documents({})) == 1  # not again
+    assert run(db.crm_companies.count_documents({"id": "co1"})) == 1
+    assert not hasattr(storage, "ONE_TIME")
 
 
-def test_imports_wait_for_the_one_time_clean_up(app, monkeypatch):
+def test_imports_do_not_wait_for_a_clean_up_marker(app, monkeypatch):
     client, db = app
     fake_usage(monkeypatch, [40])
     run(db.settings.delete_one({"key": "storage_migrations"}))
     up = client.post("/api/admin/crm/uploads", json={"filename": "c.csv", "size": 20}).json()
     client.put(f"/api/admin/crm/uploads/{up['id']}", params={"offset": 0}, content=b"Company name\nAcme\n")
-    r = client.post(f"/api/admin/crm/uploads/{up['id']}/import", json={"object": "company"})
-    assert r.status_code == 409 and "clean-up" in r.json()["detail"]
-    calls = {"n": 0}
-    real = storage._finish_crm_purge
-
-    async def blocked_twice(by, freed):
-        calls["n"] += 1
-        if calls["n"] < 3:
-            raise RuntimeError("Writes are blocked")
-        return await real(by, freed)
-
-    async def no_wait(_):
-        return None
-    monkeypatch.setattr(storage, "_finish_crm_purge", blocked_twice)
-    monkeypatch.setattr(storage.asyncio, "sleep", no_wait)
-    run(storage.startup_tasks())
-    assert calls["n"] == 3 and run(storage.one_time_done())
     assert client.post(f"/api/admin/crm/uploads/{up['id']}/import", json={"object": "company"}).status_code == 200
+
+
+def test_owner_delete_resets_the_digiprise_pull(app, monkeypatch):
+    client, db = app
+    fake_usage(monkeypatch, [40])
+    run(db.settings.update_one({"key": "digiprise_connection"}, {"$set": {"state.watermark": {"deal": "2026-12-01T00:00:00"}}}, upsert=True))
+    run(db.crm_external_ids.insert_one({"obj": "deal", "system": "digiprise", "external_id": "1", "markhub_id": "gone"}))
+    r = client.post("/api/admin/storage/crm/delete", json={"confirm": "DELETE CRM DATA"})
+    assert r.status_code == 200, r.text
+    assert not (run(db.settings.find_one({"key": "digiprise_connection"})).get("state") or {}).get("watermark")
+    assert not run(db.crm_external_ids.count_documents({}))

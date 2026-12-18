@@ -284,6 +284,10 @@ def evaluate_stage(lead: dict, settings: dict) -> tuple[str, Optional[str]]:
         return current, lead.get("stage_reason")
     if current == "mql":
         return "mql", lead.get("stage_reason")
+    if lead.get("stage_manual"):
+        # A person set this lead back to "lead": score alone never promotes it again; only a new hand-raise form
+        # (which clears the flag in intent.record_submission) does.
+        return "lead", lead.get("stage_reason")
     hand = sorted(set(lead.get("submission_types") or []) & HAND_RAISE)
     if hand:
         return "mql", f"Hand-raiser: {', '.join(hand)} request"

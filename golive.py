@@ -10,6 +10,7 @@ sending domain's DNS (SPF, DMARC, DKIM), cached for ten minutes.
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -22,6 +23,7 @@ import cache
 import database
 from auth import get_current_admin
 
+logger = logging.getLogger("solix.golive")
 router = APIRouter(prefix="/api/admin/pipeline", tags=["pipeline"], dependencies=[Depends(get_current_admin)])
 
 DKIM_SELECTORS = ("google", "selector1", "selector2", "s1", "s2", "k1", "default", "dkim", "mail")
@@ -121,16 +123,24 @@ async def readiness() -> dict:
                          f"{deals} Digiprise deals loaded" + (f", last import {str(last_imp.get('finished_at'))[:10]}" if last_imp else "") if deals
                          else "no Digiprise deals yet: EchoLocate can't hold back open deals and customers it doesn't know",
                          "Import the Digiprise deal, company and contact exports in Settings → CRM data.", "/admin/settings#crm-data"))
-    try:
+    dp = None
+    try:  # one Digiprise connection (crm_sync.py): mode, pulls, lag, maps, dead letters
         import crm_sync
-        conn = await crm_sync.connection()
-        last = ((conn.get("state") or {}).get("last_sync") or {})
-        ok_sync = bool(conn.get("enabled") and conn.get("base_url") and last.get("ok"))
-        checks.append(_check("sandbox", "digiprise_sync", "Digiprise live sync", "ok" if ok_sync else "info",
-                             f"last sync {str(last.get('at'))[:16]} UTC" if ok_sync else "not connected yet: the CRM uses the last imported files",
-                             link="/admin/settings#digiprise"))
+        dp = await crm_sync.health()
+        last = dp["last_pull"]
+        if dp["mode"] == "off" or not dp["configured"]:
+            state, detail = "info", "not connected yet: the CRM uses the last imported files"
+        elif dp["mode"] == "shadow":
+            sh = dp.get("shadow") or {}
+            state, detail = "info", ("shadow report ready: review it, claim, then switch to pull" if sh.get("complete") else "shadow mode: comparing without writing")
+        else:
+            state = "ok" if dp["ok"] else "warn"
+            detail = (f"{dp['mode'].replace('_', '-')}: last pull {str(last.get('at'))[:16]} UTC" + (f", {dp['lag_hours']} h behind Digiprise" if dp["lag_hours"] is not None else "")
+                      if dp["ok"] else "; ".join(dp["problems"]))
+        checks.append(_check("sandbox", "digiprise_sync", "Digiprise live sync", state, detail,
+                             "Settings → Digiprise connection: follow connect → test → shadow → claim → pull (docs/GO-LIVE.md).", "/admin/settings#digiprise"))
     except Exception:
-        pass
+        logger.exception("Digiprise health for go-live failed")
     sent = await _db().sends.count_documents({})
     checks.append(_check("sandbox", "journey", "Journey exercised", "ok" if sent else "info",
                          f"{sent} send(s) recorded" if sent else "no send recorded yet: approve one draft and run the sender in dry run to see the whole journey",
@@ -202,9 +212,13 @@ async def readiness() -> dict:
     slack = (cfg.get("slack") or {}).get("replies")
     checks.append(_check("live", "alerts", "Rep alerts", "ok" if slack else "warn", "#replies channel set" if slack else "positive replies only reach reps by email",
                          "Add the #replies Slack webhook in Settings → Integrations.", "/admin/settings"))
-    digi = cfg.get("digiprise_enabled") and cfg.get("digiprise_url")
-    checks.append(_check("live", "crm", "DigiPrise hand-off", "ok" if digi else "warn", "pushes after every CRM write" if digi else "hand-off stays in MarkHub",
-                         "Set the DigiPrise URL and switch it on in Settings → Integrations.", "/admin/settings"))
+    two_way = bool(dp and dp["mode"] == "two_way" and dp["configured"])
+    dead = (dp or {}).get("outbox", {}).get("dead_letter") or 0
+    digi = two_way or bool(cfg.get("digiprise_enabled") and cfg.get("digiprise_url"))
+    checks.append(_check("live", "crm", "Digiprise hand-off", ("warn" if dead else "ok") if digi else "warn",
+                         (f"{dead} push(es) failed for good: replay them" if dead else ("two-way: MarkHub changes are pushed" if two_way else "lead events are pushed"))
+                         if digi else "hand-off stays in MarkHub",
+                         "Switch the Digiprise connection to two-way in Settings → Digiprise connection.", "/admin/settings#digiprise"))
     checks.append(_check("live", "switch", "Server live-sending switch", "ok" if compliance.live_sending_allowed() else "info",
                          "OUTBOUND_LIVE_SENDING is on" if compliance.live_sending_allowed() else "off: the last switch, turned on only when everything above is green"))
 

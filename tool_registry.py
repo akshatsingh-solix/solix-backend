@@ -343,7 +343,8 @@ class Registry:
         names = [t.name for t in self.on(ctx.surface) if t.core and t.name in allowed]
         names += [n for n in must if n in allowed and n not in names]
         names += [n for n, s in r.tools if s >= min_score and n not in names]
-        await audit("route", ctx, None, {"query": f"<{len(query)} chars>", "picked": ",".join(names)}, ms=r.ms)
+        if ctx.user is not None:  # staff only: a row per visitor chat turn would bury the staff audit trail
+            await audit("route", ctx, None, {"query": f"<{len(query)} chars>", "picked": ",".join(names)}, ms=r.ms)
         return [self.tools[n] for n in names], r
 
     # Dry run and execution -----------------------------------------------------------------------------------
@@ -398,8 +399,10 @@ class Registry:
             await audit("error", ctx, name, args, ok=False, detail=str(e), ms=round((time.perf_counter() - start) * 1000, 1))
             raise
         ok = not (isinstance(result, dict) and result.get("ok") is False)
-        await audit("execute", ctx, name, args, ok=ok, ms=round((time.perf_counter() - start) * 1000, 1),
-                    detail="" if ok else str((result or {}).get("error") or "")[:300])
+        # A visitor's successful read (Sol searching the site) is not audited; their writes and failures are.
+        if not (ctx.user is None and tool.access == "read" and ok):
+            await audit("execute", ctx, name, args, ok=ok, ms=round((time.perf_counter() - start) * 1000, 1),
+                        detail="" if ok else str((result or {}).get("error") or "")[:300])
         return result
 
 

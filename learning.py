@@ -392,7 +392,7 @@ async def narrate(brief: List[dict], snap: dict) -> Optional[dict]:
         async for ev in llm.stream_completion([{"role": "system", "content": "You write a four-sentence weekly summary for a B2B marketing and sales leadership team. "
                                                                           "Use only the facts given. Lead with what changed and why it matters, then the single most "
                                                                           "important action. Plain English, no bullet points, no hype, no numbers that aren't given."},
-                                               {"role": "user", "content": prompt}], max_tokens=260, temperature=0.3, providers=providers):
+                                               {"role": "user", "content": prompt}], max_tokens=260, temperature=0.3, providers=providers, lane="agents"):
             if ev["type"] == "text":
                 out.append(ev["text"])
             elif ev["type"] == "meta":

@@ -160,6 +160,46 @@
     [
       "anything failing in the system right now",
       "ops_health"
+    ],
+    [
+      "how much is committed for this quarter and how much is best case",
+      "crm_forecast"
+    ],
+    [
+      "break the forecast down by product line",
+      "crm_forecast"
+    ],
+    [
+      "what do I still need to close each week to hit my quota",
+      "crm_quota_pace"
+    ],
+    [
+      "which reps are behind their target",
+      "crm_quota_pace"
+    ],
+    [
+      "what deals need my attention today",
+      "crm_signals"
+    ],
+    [
+      "any deals at risk because nobody has touched them",
+      "crm_signals"
+    ],
+    [
+      "show me the pipeline board for VVP",
+      "crm_pipeline_board"
+    ],
+    [
+      "how many deals sit in each stage of the pipeline",
+      "crm_pipeline_board"
+    ],
+    [
+      "pull up the crm account with its deals and people",
+      "crm_account_get"
+    ],
+    [
+      "what roles does this person have on our deals",
+      "crm_contact_get"
     ]
   ],
   "sol": [

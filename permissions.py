@@ -34,7 +34,7 @@ RANK = {lv: i for i, lv in enumerate(LEVELS)}
 
 FEATURES: Dict[str, dict] = {
     "crm": {"label": "CRM (Digiprise deals, companies, contacts, revenue reports)", "paths": ("crm",)},
-    "dashboard": {"label": "Dashboard and reports", "paths": ("reports", "stats", "notifications", "home", "intelligence")},
+    "dashboard": {"label": "Dashboard and reports", "paths": ("reports", "stats", "home", "intelligence")},
     "leads": {"label": "Leads", "paths": ("leads", "leads-export", "views", "scoring")},
     "radar": {"label": "Radar (accounts, signals, deep dives)", "paths": ("radar",)},
     "outbound": {"label": "Outbound (contacts, sequences, sending)", "paths": ("outbound",)},
@@ -46,9 +46,13 @@ FEATURES: Dict[str, dict] = {
     "website": {"label": "Website settings", "paths": ("site",)},
     "events": {"label": "Events", "paths": ("events",)},
     "inbox": {"label": "Form inbox and asset emails", "paths": ("submissions", "deliveries", "delivery")},
-    "settings": {"label": "Settings, team and users", "paths": ("settings", "team", "users", "ops", "access", "internal")},
+    # Alert settings and the alert email log (notifications), the ops outbox and runs, users, access, internal traffic.
+    "settings": {"label": "Settings, team and users", "paths": ("settings", "notifications", "users", "ops", "access", "internal")},
 }
 PATH_FEATURE = {p: f for f, spec in FEATURES.items() for p in spec["paths"]}
+# Paths every signed-in staff member needs whatever their levels: the sales team list (owner pickers in the inbox and
+# the CRM; changing it is admin-only by role) and marking one's own browser as internal at sign-in.
+OPEN_PATHS = ("/api/admin/team", "/api/admin/internal/this-browser")
 
 ROLE_LABELS = {"admin": "Admin", "sales": "Sales", "editor": "Content editor", "viewer": "Leadership (read-only)", "compliance": "Compliance"}
 SENIORITY = {"executive": "Executive / leadership", "manager": "Manager", "individual": "Individual contributor"}
@@ -62,18 +66,21 @@ def _template(edit: tuple, default: str = "view") -> Dict[str, str]:
 
 
 # What each role could do before access control existed: everyone could read every admin area; writes went to the
-# roles in each endpoint's role check.
+# roles in each endpoint's role check. Settings is the exception: it holds the ops outbox (payloads), job runs,
+# alert settings, the alert email log and users, so only admins see it unless an admin grants it.
 DEFAULT_ROLES: Dict[str, Dict[str, str]] = {
     "admin": {f: "full" for f in FEATURES},
-    "sales": _template(("leads", "radar", "outbound", "compliance", "events", "inbox", "crm")),
-    "editor": {**_template(("content", "seo", "website", "migrate", "events", "sol")), "crm": "none"},
-    "viewer": _template(()),
-    "compliance": {**_template(("compliance",)), "crm": "none"},
+    "sales": {**_template(("leads", "radar", "outbound", "compliance", "events", "inbox", "crm")), "settings": "none"},
+    "editor": {**_template(("content", "seo", "website", "migrate", "events", "sol")), "crm": "none", "settings": "none"},
+    "viewer": {**_template(()), "settings": "none"},
+    "compliance": {**_template(("compliance",)), "crm": "none", "settings": "none"},
 }
 CRM_SCOPES = {"all": "All deals", "team": "Their team's deals", "own": "Only their own deals"}
 
 
 def feature_for_path(path: str) -> Optional[str]:
+    if (path or "").rstrip("/") in OPEN_PATHS:
+        return None
     m = re.match(r"^/api/admin/([^/?]+)", path or "")
     return PATH_FEATURE.get(m.group(1)) if m else None
 

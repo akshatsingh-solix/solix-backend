@@ -71,6 +71,9 @@ DEFAULT_OUTBOUND = {
     # Go-live records (C-16, C-21): DPIA and record of processing, filled in Compliance.
     "dpia_ref": None, "dpia_date": None, "ropa_ref": None, "visitor_review_ref": None,
     "site_url": "https://www.solix.com",  # product pages linked from persona emails
+    # The domain Instantly's mailboxes send from: go-live's DNS check and per-domain health for Instantly sends. Set in
+    # Compliance, or learned from the first Instantly webhook that names the sending mailbox.
+    "instantly_sending_domain": None,
 }
 
 
@@ -78,14 +81,37 @@ def _db():
     return database.db
 
 
-SOURCE_LABELS = {"seamless": "Seamless.AI", "deep_dive": "public sources about your company", "referral": "a colleague's referral", "csv": "a business contact list",
-                 "manual": "public business sources", "hunter": "public business sources", "apollo": "a business contact database", "radar": "public business sources"}
+SOURCE_LABELS = {"seamless": "Seamless.AI", "deep_dive": "public sources about your company", "research": "public sources about your company",
+                 "leads_radar": "public sources about your company", "referral": "a colleague's referral", "csv": "a business contact list",
+                 "csv_import": "a business contact list", "import": "a business contact list", "leads": "a business contact list",
+                 "manual": "public business sources", "account": "public business sources", "radar": "public business sources",
+                 "hunter": "Hunter.io, a business email directory", "tomba_find": "Tomba.io, a business email directory", "snov_find": "Snov.io, a business email directory",
+                 "prospeo": "Prospeo, a business contact database", "skrapp": "Skrapp, a business email directory", "apollo": "Apollo.io, a business contact database",
+                 "apollo_mobile": "Apollo.io, a business contact database", "pattern+verify": "your company's public email format",
+                 "signup": "a form you filled in on our website", "website": "a form you filled in on our website", "chat": "a conversation on our website",
+                 "event": "an event you registered for", "linkedin": "your public LinkedIn profile", "digiprise": "our customer records"}
+GENERIC_SOURCE = "public business sources"
+
+
+def _source_name(raw: Optional[str]) -> Optional[str]:
+    src = (raw or "").strip().lower()
+    if not src:
+        return None
+    if src in SOURCE_LABELS:
+        return SOURCE_LABELS[src]
+    for prefix, lab in (("csv", "a business contact list"), ("import", "a business contact list"), ("research", "public sources about your company"),
+                        ("seamless", "Seamless.AI"), ("apollo", "Apollo.io, a business contact database"), ("hunter", "Hunter.io, a business email directory")):
+        if src.startswith(prefix):
+            return lab
+    return None
 
 
 def source_label(contact: dict) -> str:
-    """The named data source the Art. 14 notice must give (Art. 14(2)(f))."""
-    src = (contact.get("source") or "manual").lower()
-    return SOURCE_LABELS.get(src) or (contact.get("source") or "public business sources")
+    """The named data source the Art. 14 notice must give (Art. 14(2)(f)), in words a recipient understands: never an
+    internal code such as "csv_import". Where the address came from somewhere else than the person's details, both."""
+    who = _source_name(contact.get("source")) or GENERIC_SOURCE
+    mail = _source_name(contact.get("source_email"))
+    return f"{who} (your email address via {mail})" if mail and mail != who else who
 
 
 def live_sending_allowed() -> bool:
@@ -343,7 +369,9 @@ async def erase(email: str, by: str) -> dict:
     db = _db()
     email = email.strip().lower()
     counts = {}
-    contacts = [c async for c in db.contacts.find({"email": email}, {"_id": 0, "id": 1, "name": 1, "company_id": 1})]
+    contacts = [c async for c in db.contacts.find({"email": email}, {"_id": 0, "id": 1, "name": 1, "company_id": 1, "linkedin_url": 1})]
+    import ledger
+    ledger_keys = sorted({k for c in contacts for k in ledger.keys_for({**c, "email": email})} | set(ledger.keys_for({"email": email})))
     contact_ids = [c["id"] for c in contacts]
     lead_ids = [l["id"] async for l in db.leads.find({"email": email}, {"_id": 0, "id": 1})]
     visitor_ids = [v["id"] async for v in db.visitors.find({"$or": [{"email": email}, {"lead_id": {"$in": lead_ids}}]}, {"_id": 0, "id": 1})]
@@ -363,6 +391,8 @@ async def erase(email: str, by: str) -> dict:
         ("event_registrations", db.event_registrations.delete_many({"email": email})),
         ("deliveries", db.deliveries.delete_many({"email": email})),
         ("notifications", db.notifications.delete_many({"lead_email": email})),
+        # The outreach ledger keys a person by their LinkedIn id in clear and a hash of the email: both go.
+        ("outreach_ledger", db.outreach_ledger.delete_many({"keys": {"$in": ledger_keys}})),
     ]
     for name, op in ops_:
         res = await op
@@ -386,6 +416,8 @@ async def erase(email: str, by: str) -> dict:
     await db.suppression.update_one({"email_hash": email_hash(email)}, {"$set": {"email": None}})
     if os.environ.get("INSTANTLY_API_KEY"):
         await ops.enqueue("instantly_delete", "erasure", {"email": email}, key=f"erase:{email_hash(email)}")
+    import crm_push
+    counts["crm_contacts"] = await crm_push.erase(email, by)  # CRM copies anonymised; Digiprise asked to anonymise by contactId
     await ops.digiprise("contact.erased", {"email_hash": email_hash(email)}, key=f"dp-erase:{email_hash(email)}")
     rec = {"id": str(uuid.uuid4()), "email_hash": email_hash(email), "requested_by": by, "completed_at": now_iso(), "counts": counts}
     await db.erasure_requests.insert_one(dict(rec))
@@ -400,6 +432,7 @@ class OutboundSettingsIn(BaseModel):
     approval_required: Optional[bool] = None
     provider: Optional[str] = Field(default=None, pattern="^(dry_run|smtp|instantly)$")
     instantly_campaign_id: Optional[str] = Field(default=None, max_length=80)
+    instantly_sending_domain: Optional[str] = Field(default=None, max_length=200, pattern=r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
     blocked_countries: Optional[List[str]] = None
     postal_address: Optional[str] = Field(default=None, max_length=300)
     sender_name: Optional[str] = Field(default=None, max_length=120)
@@ -467,9 +500,65 @@ async def put_settings(body: OutboundSettingsIn, user: dict = Depends(get_curren
         values["enroll_hold_reason"] = None
     if values.get("linkedin_paused") is False:
         values["linkedin_pause_reason"] = None
+    if values.get("instantly_sending_domain"):
+        values["instantly_sending_domain"] = values["instantly_sending_domain"].strip().lower()
     saved = await save_outbound_settings(values)
     await ops.notify("watchdog", f"Outbound settings changed by {user['email']}: sending {'on' if saved['sending_enabled'] else 'off'}, {'paused' if saved['paused'] else 'running'}, provider {saved['provider']}.", event="settings")
     return saved
+
+
+class KillSwitchIn(BaseModel):
+    """The stop buttons. Any admin may press them in an incident; turning things back on stays with whoever holds the
+    "Live sending and compliance rules" control (PUT /settings)."""
+    paused: Optional[bool] = None
+    enroll_hold: Optional[bool] = None
+    linkedin_paused: Optional[bool] = None
+    sending_enabled: Optional[bool] = None
+    reason: Optional[str] = Field(default=None, max_length=300)
+
+
+SAFE_DIRECTION = {"paused": True, "enroll_hold": True, "linkedin_paused": True, "sending_enabled": False}
+
+
+@router.post("/kill-switches", dependencies=[Depends(require_roles("admin"))])
+async def kill_switches(body: KillSwitchIn, user: dict = Depends(get_current_admin)):
+    values = body.model_dump(exclude_none=True)
+    reason = (values.pop("reason", None) or "").strip()
+    if not values:
+        raise HTTPException(status_code=422, detail="Choose what to stop: paused, enroll_hold, linkedin_paused or sending_enabled")
+    current = await outbound_settings()
+    unsafe = [k for k, v in values.items() if v != SAFE_DIRECTION[k] and current.get(k) != v]
+    if unsafe:
+        import core
+        if not await core.allowed(user, "sending"):
+            raise HTTPException(status_code=403, detail="Any admin can stop sending. Turning it back on needs the owner (or the live sending control): use Compliance settings.")
+    why = f"{reason or 'Stopped by hand'} ({user['email']}, {now_iso()[:16]} UTC)"
+    if values.get("paused"):
+        values["pause_reason"] = why
+    if values.get("enroll_hold"):
+        values["enroll_hold_reason"] = why
+    if values.get("linkedin_paused"):
+        values["linkedin_pause_reason"] = why
+    for k, field in (("paused", "pause_reason"), ("enroll_hold", "enroll_hold_reason"), ("linkedin_paused", "linkedin_pause_reason")):
+        if values.get(k) is False:
+            values[field] = None
+    saved = await save_outbound_settings(values)
+    changes = ", ".join(f"{k} {'on' if v else 'off'}" for k, v in body.model_dump(exclude_none=True).items() if k != "reason")
+    await ops.notify("watchdog", f"Outbound kill switch by {user['email']}: {changes}." + (f" Reason: {reason}" if reason else ""), event="kill_switch")
+    return saved
+
+
+class RetentionToggleIn(BaseModel):
+    enforce: bool
+
+
+@router.put("/retention", dependencies=[can_comply])
+async def set_retention(body: RetentionToggleIn, user: dict = Depends(get_current_admin)):
+    """Whether retention deletes records past their time or only reports them. Compliance owns this decision, so the
+    compliance role (and admins) can set it here; the rest of the outbound settings stay with the sending control."""
+    saved = await save_outbound_settings({"retention_enforce": body.enforce})
+    await ops.notify("watchdog", f"Retention {'enforced (records past their time are deleted)' if body.enforce else 'report only'}: set by {user['email']}.", event="retention")
+    return {"enforced": saved["retention_enforce"]}
 
 
 @router.get("/suppression", dependencies=[can_suppress])

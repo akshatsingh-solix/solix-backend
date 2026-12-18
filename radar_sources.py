@@ -1735,6 +1735,12 @@ async def probe(name: str) -> dict:
         return {"ok": False, "detail": "Unknown provider"}
     if not pv.configured(spec):
         return {"ok": False, "detail": "Not set up: " + (", ".join(spec.env) or "keyless sources are off")}
+    # A test is a real request: a keyed provider spends a unit of its allowance on it. So it is refused when the
+    # allowance is used up, and what it spends is counted like any other lookup.
+    if not spec.keyless:
+        room, why = await pv.headroom(spec)
+        if not room:
+            return {"ok": False, "detail": f"Not tested, to save credits: {why}."}
     started = time.monotonic()
     async with httpx.AsyncClient(follow_redirects=True, headers=UA) as client:
         try:
@@ -1781,7 +1787,10 @@ async def probe(name: str) -> dict:
         except Exception as exc:  # noqa: BLE001
             import radar_intel
             return {"ok": False, "detail": radar_intel.why(exc) if isinstance(exc, httpx.HTTPStatusError) else f"{type(exc).__name__}: {str(exc)[:200]}"}
+    units = 1
     if isinstance(out, Billed):
-        out = out.value
+        out, units = out.value, out.units
+    if not spec.keyless:
+        await pv.charge(spec, units)
     n = len(out) if isinstance(out, (list, dict)) else (1 if out else 0)
     return {"ok": True, "detail": f"Answered in {time.monotonic() - started:.1f}s ({n} item{'s' if n != 1 else ''}).", "sample": (out[:2] if isinstance(out, list) else out)}

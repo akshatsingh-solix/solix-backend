@@ -12,6 +12,16 @@ os.environ.setdefault("RADAR_KEYLESS_SOURCES", "off")
 
 
 @pytest.fixture(autouse=True)
+def _fresh_submission_limits():
+    """The public form limit is per process: one test's forms must not count against the next test's."""
+    import sys
+    srv = sys.modules.get("server")
+    if srv is not None:
+        srv._submission_hits.clear()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _fresh_providers():
     import providers
     providers.reset()

@@ -42,6 +42,8 @@ RULES: List[dict] = [
     {"coll": "ip_cache", "field": "at", "kind": "date", "days": 90, "floor": 7, "label": "Visitor network cache"},
     {"coll": "crm_webhook_events", "field": "at", "kind": "iso", "days": 30, "floor": 3, "label": "Digiprise webhook receipts"},
     {"coll": "crm_connection_log", "field": "at", "kind": "iso", "days": 90, "floor": 14, "label": "Digiprise connection log"},
+    {"coll": "crm_sync_shadow", "field": "at", "kind": "iso", "days": 30, "floor": 3, "label": "Digiprise shadow report rows"},
+    {"coll": "crm_sync_conflicts", "field": "at", "kind": "iso", "days": 90, "floor": 14, "label": "Digiprise sync conflicts"},
     {"coll": "login_attempts", "field": "last_attempt", "kind": "iso", "days": 30, "floor": 1, "label": "Sign-in attempts"},
     {"coll": "ops_runs", "field": "started_at", "kind": "iso", "days": 45, "floor": 7, "label": "Background job history",
      "filter": {"status": {"$ne": "running"}}},
@@ -51,6 +53,8 @@ RULES: List[dict] = [
     {"coll": "events", "field": "at_dt", "kind": "date", "days": 180, "floor": 45, "label": "Website page events (raw)"},
     {"coll": "visitors", "field": "last_seen", "kind": "iso", "days": 395, "floor": 90, "label": "Anonymous visitor profiles",
      "filter": {"lead_id": None}, "visitors": True},
+    {"coll": "crm_copilot_threads", "field": "updated_at", "kind": "iso", "days": 90, "floor": 30, "label": "Sol for CRM conversations"},
+    {"coll": "crm_copilot_feedback", "field": "at", "kind": "iso", "days": 365, "floor": 90, "label": "Sol for CRM answer ratings"},
     {"coll": "tool_audit", "field": "at_dt", "kind": "date", "days": 365, "floor": 90, "label": "AI tool audit log"},
     {"coll": "llm_calls", "field": "at_dt", "kind": "date", "days": 400, "floor": 120, "label": "AI model call log"},
 ]
@@ -242,7 +246,7 @@ async def check_ceiling() -> None:
 # --- Deleting the CRM data ----------------------------------------------------------------------------------------------
 
 CRM_DATA = ["crm_deals", "crm_companies", "crm_contacts", "crm_deal_events", "crm_imports", "crm_uploads", "crm_upload_parts", "crm_snapshots",
-            "crm_webhook_events"]
+            "crm_webhook_events", "crm_external_ids", "crm_links", "crm_sync_shadow", "crm_sync_conflicts"]
 
 
 async def _drop_crm() -> float:
@@ -263,6 +267,8 @@ async def _finish_crm_purge(by: str, freed: float) -> None:
     db = _db()
     await db.companies.update_many({"crm": {"$exists": True}}, {"$unset": {"crm": ""}})
     await db.leads.update_many({"crm": {"$exists": True}}, {"$unset": {"crm": ""}})
+    # The Digiprise pull starts again from the top: its watermarks described records that are gone now.
+    await db.settings.update_one({"key": "digiprise_connection"}, {"$unset": {"state.watermark": "", "state.cursor": "", "state.shadow": ""}})
     import cache
     import crm
     await crm.ensure_indexes()
@@ -279,40 +285,21 @@ async def purge_crm(by: str) -> dict:
     return {"freed_mb": freed}
 
 
-ONE_TIME = "crm_purge_2026_12_17"  # the owner asked for the partial import of 17 Dec 2026 to be removed
-
-
-async def one_time_done() -> bool:
-    doc = await _db().settings.find_one({"key": "storage_migrations"}, {"_id": 0}) or {}
-    return ONE_TIME in (doc.get("done") or [])
-
-
-async def startup_tasks(retry_seconds: int = 60, attempts: int = 180) -> None:
-    """Run after a start, once the previous server has stopped: the one-time CRM clean-up, then clean-up.
-    The drop happens once; the writes that follow (and the marker that stops it running again) are retried until
-    Atlas accepts writes again. Until the marker is written, CRM imports are refused, so a new import can never be
-    dropped by a later start."""
+async def startup_tasks() -> None:
+    """Run after a start, once the previous server has stopped: storage clean-up (old logs and caches by the retention
+    rules). Start-up never deletes CRM data: that is only the owner's confirmed "Delete CRM data" (POST /crm/delete)."""
     await asyncio.sleep(90)  # the server this one replaces may still be writing for a moment
-    try:
-        if not await one_time_done():
-            by = "one-time clean-up (owner request, 17 Dec 2026)"
-            freed = await _drop_crm()
-            logger.warning("one-time CRM clean-up: dropped %s MB; finishing", freed)
-            for i in range(attempts):
-                try:
-                    await _finish_crm_purge(by, freed)
-                    await _db().settings.update_one({"key": "storage_migrations"}, {"$addToSet": {"done": ONE_TIME}}, upsert=True)
-                    break
-                except Exception as exc:  # noqa: BLE001  usually Atlas still blocking writes
-                    if i == 0 or i % 10 == 0:
-                        logger.warning("one-time CRM clean-up waiting for writes to reopen: %s", str(exc)[:200])
-                    await asyncio.sleep(retry_seconds)
-    except Exception:  # noqa: BLE001
-        logger.exception("one-time CRM clean-up failed; it runs again at the next start")
     try:
         await housekeep("start-up")
     except Exception:  # noqa: BLE001
         logger.exception("storage clean-up at start-up failed")
+    try:  # secrets saved under an older key (JWT_SECRET before MARKHUB_SECRET_KEY) move to the current key
+        import crm_sync
+        n = await crm_sync.reencrypt_secrets()
+        if n:
+            logger.info("re-encrypted %d stored secret(s) with the current key", n)
+    except Exception:  # noqa: BLE001
+        logger.exception("re-encrypting stored secrets failed")
 
 
 # --- API (owner only: core control "storage") ---------------------------------------------------------------------------

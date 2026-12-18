@@ -454,7 +454,7 @@ class PromoIn(BaseModel):
     active: bool = True
     max_uses: Optional[int] = Field(default=None, ge=1)
     tickets: List[str] = Field(default_factory=list)
-    uses: int = 0
+    uses: int = 0  # ignored on save: the server keeps the count (registrations raise it)
 
 
 class EventSettingsIn(BaseModel):
@@ -476,7 +476,7 @@ async def admin_event(slug: str):
 
 @admin.put("/{slug}", dependencies=[can_configure])
 async def update_event(slug: str, body: EventSettingsIn, user: dict = Depends(get_current_admin)):
-    await get_event(slug)
+    current = await get_event(slug)
     data = body.model_dump()
     ids = [t["id"] for t in data["tickets"]]
     if len(ids) != len(set(ids)):
@@ -496,8 +496,15 @@ async def update_event(slug: str, body: EventSettingsIn, user: dict = Depends(ge
     codes = [p["code"].upper() for p in data["promo_codes"]]
     if len(codes) != len(set(codes)):
         raise HTTPException(status_code=422, detail="Promo codes must be unique.")
-    for p in data["promo_codes"]:
+    # A promo's use count is the server's, never the form's (a save made while someone registers would undo the use),
+    # and a max_uses the form didn't send is kept.
+    stored = {(p.get("code") or "").upper(): p for p in current.get("promo_codes") or []}
+    for p, sent in zip(data["promo_codes"], body.promo_codes):
         p["code"] = p["code"].upper()
+        before = stored.get(p["code"]) or {}
+        p["uses"] = int(before.get("uses") or 0)
+        if "max_uses" not in sent.model_fields_set and before:
+            p["max_uses"] = before.get("max_uses")
     await db.event_configs.update_one({"slug": slug}, {"$set": {**data, "updated_at": now_iso(), "updated_by": user["email"]}})
     cache.bump("events")
     return await get_event(slug)

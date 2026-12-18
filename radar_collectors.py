@@ -334,10 +334,27 @@ async def crustdata(client: httpx.AsyncClient, settings: dict, budget: dict) -> 
 
 # --- DNS and certificate fingerprints -----------------------------------------------------------
 
+_HOST_TOKEN = re.compile(r"[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?(?:\.[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?)*")
+
+
+def _fp_match(pattern: str, hosts: List[str]) -> bool:
+    """A fingerprint matches whole DNS names, never a substring: "mimecast.com" matches mimecast.com and any host under
+    it; a product name ("documentum", "d2") matches a whole label, and a long one also a label it starts
+    ("documentum-prod", "delphix01"). So "ad2.example.com" or "seooptim.example" never read as a competitor."""
+    p = pattern.lower().strip(".")
+    if "." in p:
+        return any(h == p or h.endswith("." + p) for h in hosts)
+    for h in hosts:
+        for label in h.split("."):
+            if label == p or (len(p) >= 5 and len(label) > len(p) and label.startswith(p) and label[len(p)] in "-0123456789"):
+                return True
+    return False
+
+
 def _fingerprint(value: str) -> Optional[str]:
-    v = (value or "").lower()
+    hosts = _HOST_TOKEN.findall((value or "").lower())
     for fp in rm.DNS_FINGERPRINTS:
-        if any(p in v for p in fp["patterns"]):
+        if any(_fp_match(p, hosts) for p in fp["patterns"]):
             return fp["key"]
     return None
 
@@ -388,7 +405,7 @@ async def dns_records(client: httpx.AsyncClient, domain: str, use_crtsh: bool = 
                 got = await doh(client, domain, rtype)
                 if got is not None:
                     out[rtype] = got
-    if use_crtsh:
+    if use_crtsh and await pv.enabled("crtsh"):  # switched off in Data sources, or keyless sources off (tests): no call
         try:
             body = await _capped_get(client, "https://crt.sh/", params={"q": f"%.{domain}", "output": "json", "exclude": "expired"}, timeout=25)
             if body and body[:1] == b"[":

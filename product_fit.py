@@ -113,6 +113,52 @@ ADJACENT: Dict[str, List[tuple]] = {
 PLATFORM = "common-data-platform"
 
 
+# Digiprise / CRM catalogue products (crm_model.PRODUCT_FAMILIES and crm_products) -> the product_fit slug they are.
+# Keys are lower-case names without "Solix"; products with no counterpart here (Emagia, add-ons, connectors, test
+# data) map to nothing rather than to a guess.
+CRM_PRODUCT_SLUGS: Dict[str, str] = {
+    "enterprise archiving": "enterprise-archiving", "active archiving": "active-archiving-compliance", "oebs active archiving": "oracle-oebs-archiving",
+    "sap active archiving": "sap-archiving", "sap archiving": "sap-archiving", "email archiving": "email-archiving", "file archiving": "file-archiving",
+    "database archiving": "database-archiving", "oebs data access pack": "oracle-oebs-archiving", "oebs modules": "oracle-oebs-archiving",
+    "oracle ebs archiving": "oracle-oebs-archiving", "mainframe archiving": "mainframe-archiving",
+    "application retirement": "application-retirement", "application retirement on demand": "application-retirement",
+    "enterprise ai": "enterprise-ai", "eai pharma": "eai-pharma", "dataask": "data-ask", "data ask": "data-ask", "datasense": "data-sense", "data sense": "data-sense",
+    "data lake": "enterprise-data-lake", "enterprise data lake": "enterprise-data-lake", "cdp other": "common-data-platform", "cdp data discovery": "common-data-platform",
+    "common data platform": "common-data-platform", "federated governance": "enterprise-data-governance", "data governance": "enterprise-data-governance",
+    "enterprise content services": "enterprise-content-services", "masking": "consumer-data-privacy", "data privacy": "consumer-data-privacy",
+    "ediscovery": "ediscovery", "e discovery": "ediscovery", "data preservation": "data-preservation", "ai governance": "ai-governance",
+    "enterprise edition": "enterprise-edition", "services": "services", "professional services": "services", "managed services": "services",
+    "cdp ps services": "services", "training": "services", "solix academy": "services",
+}
+_CRM_WORDS = [(re.compile(rx, re.I), slug) for rx, slug in (
+    (r"\b(oebs|e-?business suite)\b", "oracle-oebs-archiving"), (r"\bsap\b", "sap-archiving"), (r"\bmainframe\b", "mainframe-archiving"),
+    (r"\bretire", "application-retirement"), (r"\bemail\b", "email-archiving"), (r"\bfile\b.*archiv", "file-archiving"),
+    (r"\bdatabase\b.*archiv", "database-archiving"), (r"archiv", "enterprise-archiving"), (r"\blake(house)?\b", "enterprise-data-lake"),
+    (r"\bgovernance\b", "enterprise-data-governance"), (r"\bcdp\b", "common-data-platform"), (r"\b(eai|enterprise ai)\b", "enterprise-ai"),
+)]
+
+
+def crm_product_slug(name: Optional[str]) -> Optional[str]:
+    """The product_fit slug for one CRM product name ("SAP Active Archiving" -> sap-archiving), or None."""
+    k = re.sub(r"\(.*?\)", "", str(name or "")).lower()
+    k = re.sub(r"[^a-z0-9]+", " ", k).strip()
+    if k in CRM_PRODUCT_SLUGS:
+        return CRM_PRODUCT_SLUGS[k]
+    k = re.sub(r"^solix\s+", "", k)
+    if not k:
+        return None
+    if k in CRM_PRODUCT_SLUGS:
+        return CRM_PRODUCT_SLUGS[k]
+    if k in PRODUCTS or k.replace(" ", "-") in PRODUCTS:
+        return k.replace(" ", "-")
+    return next((slug for rx, slug in _CRM_WORDS if rx.search(k)), None)
+
+
+def crm_product_slugs(names) -> List[str]:
+    """Slugs for the products on an account's won deals, most-sold first, without repeats."""
+    return list(dict.fromkeys(s for s in (crm_product_slug(n) for n in names or []) if s))
+
+
 def label(slug: Optional[str]) -> Optional[str]:
     return (PRODUCTS.get(slug) or {}).get("label") or (slug.replace("-", " ").title() if slug else None)
 
@@ -128,8 +174,9 @@ def recommend(company: dict, signals: Optional[List[dict]] = None, *, lead_produ
     import radar_model as rm
     signals = signals or []
     weights = weights or {}
-    owned = set(company.get("products_owned") or [])
-    is_customer = bool(company.get("is_customer") or owned)
+    crm = company.get("crm") or {}  # the linked Digiprise / CRM account (crm.sync_radar): customer flag and won-deal products
+    owned = set(company.get("products_owned") or []) | {p for p in crm.get("won_products") or [] if p in PRODUCTS}
+    is_customer = bool(company.get("is_customer") or crm.get("customer") or owned)
     industry = company.get("industry_slug") or dq.industry_slug(company.get("industry"))
     seg = company.get("segment")
     score: Dict[str, float] = {}

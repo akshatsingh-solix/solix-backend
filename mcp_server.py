@@ -204,7 +204,7 @@ async def mcp_endpoint(request: Request):
         body = await request.json()
     except ValueError:
         return JSONResponse({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}}, status_code=400)
-    ctx = tr.Ctx(surface="mcp", user=user, mode=mode, authorization=f"Bearer {create_access_token(user['id'], user['email'])}", extra={"jti": jti})
+    ctx = tr.Ctx(surface="mcp", user=user, mode=mode, authorization=f"Bearer {create_access_token(user['id'], user['email'], user.get('token_version') or 0)}", extra={"jti": jti})
     list_all = request.query_params.get("tools") == "all"
     batch = body if isinstance(body, list) else [body]
     out = [r for r in [await handle(m, ctx, list_all) for m in batch if isinstance(m, dict)] if r is not None]

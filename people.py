@@ -73,6 +73,7 @@ async def _save_team(members: List[dict], former: Optional[List[dict]] = None) -
     await _db().settings.update_one({"key": "team"}, {"$set": sets}, upsert=True)
     cache.bump("radar_ctx")
     cache.bump("internal")
+    cache.bump("crm")  # CRM owners, managers and team scope read the team (crm.people_map)
 
 
 def _find(members: List[dict], email: str) -> Optional[dict]:
@@ -134,6 +135,7 @@ async def _save_territories(t: dict) -> None:
     clean = {k: t[k] for k in rm.DEFAULT_TERRITORIES if k in t}
     await _db().settings.update_one({"key": "territories"}, {"$set": {**clean, "updated_at": now_iso()}}, upsert=True)
     cache.bump("radar_ctx")
+    cache.bump("crm")  # reporting lines: CRM team scope and approvals
 
 
 def _territory_refs(t: dict, name: str) -> Dict[str, int]:

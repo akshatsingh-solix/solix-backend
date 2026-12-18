@@ -536,8 +536,10 @@ def test_details_build_up_across_messages_into_one_lead(chat_app, monkeypatch):
     lead = run_sync(fake_db.leads.find_one({"email": "priya@gmail.com"}, {"_id": 0}))
     assert lead["name"] == "Priya Shah" and lead.get("company") is None
     assert chat.ALERTS == [("chat", "priya@gmail.com")]
-    # Sol is told what it already knows, so it doesn't ask again.
-    assert "No contact details saved yet" not in prompts[1] and "name: Priya Shah" in prompts[1]
+    # Sol is told what it already knows, so it doesn't ask again. These providers aren't marked private, so it is told
+    # which details are saved, not what they are (privacy by default, sol_config.share_contact_details).
+    assert "No contact details saved yet" not in prompts[1] and "(withheld from you for privacy): name" in prompts[1]
+    assert "Priya Shah" not in prompts[1]
 
 
 def test_model_tool_saves_details_the_patterns_missed(chat_app, monkeypatch):
@@ -761,3 +763,111 @@ def test_chat_message_times_always_increase():
     import chat
     stamps = [chat._message_time() for _ in range(2000)]  # far faster than the clock ticks
     assert stamps == sorted(stamps) and len(set(stamps)) == len(stamps)
+
+
+# ---------- privacy, cache key, unfinished answers, logging, lanes, eval runs (spec §9) ----------
+def test_contact_details_reach_only_private_models(chat_app, monkeypatch):
+    from fastapi.testclient import TestClient
+    import sol_config
+    chat, app, fake_db = chat_app
+    prompts = []
+
+    async def capture(messages, tools=None, **kw):
+        prompts.append(messages)
+        yield {"type": "text", "text": "ok"}
+
+    monkeypatch.setattr(chat, "stream_completion", capture)
+    with TestClient(app) as client:
+        _post(client, "sess-priv-1", "Hi, I'm Robin Example, robin@corp.example, +1 415 555 0100")
+        _post(client, "sess-priv-1", "what does archiving cost?")
+    shared = json.dumps(prompts[1])
+    assert "robin@corp.example" not in shared and "Robin Example" not in shared and "555 0100" not in shared
+    assert "[email]" in shared and "withheld from you for privacy" in shared
+    # Every provider that may answer is private: the details help Sol answer personally.
+    prompts.clear()
+    monkeypatch.setattr(chat, "configured_providers", lambda: [provider("local")])
+    monkeypatch.setattr(sol_config, "_cached", None)
+    with TestClient(app) as client:
+        _post(client, "sess-priv-1", "and for SAP?")
+    assert "name: Robin Example" in prompts[0][0]["content"] and "robin@corp.example" in json.dumps(prompts[0])
+
+
+def test_masking_keeps_years_and_versions():
+    import chat
+    assert chat.mask_contact("from 2020-2024 on v12.1, call +44 20 7946 0958 or a.b@c.example") == "from 2020-2024 on v12.1, call  [phone] or [email]"
+
+
+def test_answer_cache_key_follows_content_not_rebuilds(monkeypatch):
+    import sol_learning
+    key = sol_learning.cache_key("How does SAP archiving work?", "en")
+    monkeypatch.setattr(sol_search, "_version", sol_search._version + 5)  # rebuilt five times, same knowledge
+    assert sol_learning.cache_key("How does SAP archiving work?", "en") == key
+    chunks = [{"id": "a", "url": "/a", "text": "one"}, {"id": "b", "url": "/b", "text": "two"}]
+    assert sol_search._fingerprint_of(chunks) == sol_search._fingerprint_of(list(reversed(chunks)))
+    assert sol_search._fingerprint_of(chunks) != sol_search._fingerprint_of([chunks[0], {**chunks[1], "text": "changed"}])
+    monkeypatch.setattr(sol_search, "_fingerprint", "different-knowledge")
+    assert sol_learning.cache_key("How does SAP archiving work?", "en") != key
+
+
+def test_a_failure_mid_answer_keeps_the_partial_turn(chat_app, monkeypatch):
+    from fastapi.testclient import TestClient
+    chat, app, fake_db = chat_app
+
+    async def breaks(messages, tools=None, **kw):
+        yield {"type": "text", "text": "Archiving moves cold data "}
+        raise llm.ProviderError("a/m failed mid-stream: reset")
+
+    monkeypatch.setattr(chat, "stream_completion", breaks)
+    events = _post(TestClient(app), "sess-mid-1", "tell me about archiving")
+    assert events[-1] == {"error": "The concierge is temporarily unavailable. Please try again.", "incomplete": True}
+    saved = run_sync(fake_db.chat_messages.find({"session_id": "sess-mid-1", "role": "assistant"}, {"_id": 0}).to_list(5))
+    assert len(saved) == 1 and saved[0]["incomplete"] is True and saved[0]["content"].startswith("Archiving moves")
+
+
+def test_sol_answers_reach_llm_calls_sampled_and_visitor_turns_skip_the_audit(chat_app, monkeypatch):
+    from fastapi.testclient import TestClient
+    chat, app, fake_db = chat_app
+    monkeypatch.setattr(chat, "_sol_logged", {})
+
+    async def answer(messages, tools=None, **kw):
+        yield {"type": "text", "text": "Here is how it works."}
+        yield {"type": "meta", "provider": "a", "model": "m"}
+
+    monkeypatch.setattr(chat, "stream_completion", answer)
+    client = TestClient(app)
+    _post(client, "sess-log-1", "how does archiving work?")
+    _post(client, "sess-log-2", "how does retirement work?")
+    rows = run_sync(fake_db.llm_calls.find({"agent": "sol"}, {"_id": 0}).to_list(10))
+    assert len(rows) == 1 and rows[0]["model"] == "m" and rows[0]["ok"] is True  # one row per model per hour
+    assert run_sync(fake_db.tool_audit.count_documents({"surface": "sol", "phase": "route"})) == 0
+
+
+def test_background_rest_does_not_rest_sol():
+    llm.reset_rest()
+    client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: httpx.Response(429, text="rate limited") if r.url.host == "a.test" else httpx.Response(200, text=sse_body(text_chunk("hi")))))
+    collect(llm.stream_completion([{"role": "user", "content": "x"}], providers=[provider("a"), provider("b")], client=client, lane="agents"))
+    assert not llm._available(("a", "m"), "agents") and llm._available(("a", "m"), "sol")
+    # A model that is gone (or out of its daily allowance) rests everywhere.
+    client = httpx.AsyncClient(transport=httpx.MockTransport(
+        lambda r: httpx.Response(404, text="model_not_found") if r.url.host == "c.test" else httpx.Response(200, text=sse_body(text_chunk("hi")))))
+    collect(llm.stream_completion([{"role": "user", "content": "x"}], providers=[provider("c"), provider("b")], client=client, lane="agents"))
+    assert not llm._available(("c", "m"), "sol") and not llm._available(("c", "m"), "copilot")
+    llm.reset_rest()
+
+
+def test_the_live_eval_key_passes_the_address_limit(chat_app, monkeypatch):
+    from fastapi.testclient import TestClient
+    chat, app, _ = chat_app
+    monkeypatch.setitem(chat.LIMITS, "ip", (2, 3600))
+
+    async def quick(messages, tools=None, **kw):
+        yield {"type": "text", "text": "ok"}
+
+    monkeypatch.setattr(chat, "stream_completion", quick)
+    client = TestClient(app)
+    post = lambda i, h=None: client.post("/api/chat/stream", json={"session_id": f"sess-ev-{i}", "message": "hi"}, headers=h or {}).status_code  # noqa: E731
+    assert [post(i) for i in range(3)] == [200, 200, 429]
+    monkeypatch.setenv("SOL_EVAL_KEY", "eval-key-0123456789")
+    assert post(4, {"X-Sol-Eval-Key": "wrong-key-0123456789"}) == 429
+    assert post(5, {"X-Sol-Eval-Key": "eval-key-0123456789"}) == 200

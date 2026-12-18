@@ -235,7 +235,7 @@ def _ordered_terms(text: str) -> str:
 
 def cache_key(message: str, language: str) -> str:
     from knowledge import PROMPT_VERSION  # answers written under an older prompt are never served again
-    return hashlib.sha1(f"{language}|{PROMPT_VERSION}|{sol_search.version()}|{_ordered_terms(message)}".encode()).hexdigest()
+    return hashlib.sha1(f"{language}|{PROMPT_VERSION}|{sol_search.knowledge_fingerprint()}|{_ordered_terms(message)}".encode()).hexdigest()
 
 
 async def cached_answer(message: str, language: str) -> Optional[dict]:

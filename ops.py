@@ -85,25 +85,65 @@ async def last_run(job: str, status: Optional[str] = "ok") -> Optional[dict]:
 # --- Integrations settings --------------------------------------------------------
 
 async def integrations() -> dict:
+    """Slack channels, plus the Digiprise push as the one Digiprise connection sees it (crm_sync.connection): the old
+    `digiprise_url` / `digiprise_enabled` here are read there as fallbacks for the events address."""
     doc = await _db().settings.find_one({"key": "integrations"}, {"_id": 0}) or {}
     slack = {c: (doc.get("slack") or {}).get(c) or os.environ.get(f"SLACK_WEBHOOK_{c.upper()}") for c in SLACK_CHANNELS}
+    import crm_sync
+    c = await crm_sync.connection()
     return {
         "slack": slack,
-        "digiprise_url": doc.get("digiprise_url") or os.environ.get("DIGIPRISE_URL"),
-        "digiprise_enabled": bool(doc.get("digiprise_enabled", bool(os.environ.get("DIGIPRISE_URL")))),
+        "digiprise_url": c.get("events_url") or None,
+        "digiprise_enabled": bool((c.get("push_events") and c.get("events_url")) or (c["mode"] == "two_way" and c["base_url"])),
+        "digiprise_mode": c["mode"],
     }
 
 
 # --- Outbox -----------------------------------------------------------------------
 
+class RetryLater(Exception):
+    """The receiver asked to wait (429, 5xx): retried with backoff, never sooner than `seconds`."""
+
+    def __init__(self, message: str, seconds: Optional[float] = None):
+        super().__init__(message)
+        self.seconds = seconds
+
+
+class Permanent(Exception):
+    """The receiver refused the item (4xx): retrying won't help. Digiprise items become dead letters."""
+
+
 async def enqueue(target: str, event: str, payload: dict, key: Optional[str] = None) -> Optional[dict]:
-    """Queue one outbound delivery. `key` makes it idempotent (same key = sent once)."""
-    if key and await _db().ops_outbox.find_one({"key": key}, {"_id": 1}):
-        return None
+    """Queue one outbound delivery. `key` makes it idempotent (same key = sent once): an atomic insert-if-missing,
+    backed by a unique index on keyed items (ensure_outbox_index), so two callers at once can't both queue it."""
+    from pymongo.errors import DuplicateKeyError
     doc = {"id": str(uuid.uuid4()), "target": target, "event": event, "payload": payload, "key": key, "status": "pending", "attempts": 0,
            "next_attempt_at": now_iso(), "created_at": now_iso()}
-    await _db().ops_outbox.insert_one(dict(doc))
-    return doc
+    if not key:
+        await _db().ops_outbox.insert_one(dict(doc))
+        return doc
+    try:
+        res = await _db().ops_outbox.update_one({"key": key}, {"$setOnInsert": dict(doc)}, upsert=True)
+    except DuplicateKeyError:
+        return None
+    return doc if res.upserted_id is not None else None
+
+
+async def ensure_outbox_index() -> None:
+    """Keyed outbox items are unique (only items with a string key; the rest carry none). Replaces the old plain
+    `key_1` index. If existing duplicates keep the unique index from building, the plain one is put back and the
+    insert-if-missing in enqueue still applies. Only an index changes; no item is touched."""
+    coll = _db().ops_outbox
+    info = await coll.index_information()
+    if "key_unique" in info:
+        return
+    if "key_1" in info:
+        await coll.drop_index("key_1")
+    try:
+        await coll.create_index("key", name="key_unique", unique=True, partialFilterExpression={"key": {"$type": "string"}})
+    except Exception:  # noqa: BLE001 - duplicates from before: keep the lookup index, log, carry on
+        logger.warning("outbox keys are not unique yet (older duplicates); kept a plain index")
+        await coll.create_index("key", sparse=True)
 
 
 async def notify(channel: str, text: str, *, event: str = "message", key: Optional[str] = None, data: Optional[dict] = None) -> None:
@@ -112,10 +152,9 @@ async def notify(channel: str, text: str, *, event: str = "message", key: Option
 
 
 async def digiprise(event: str, data: dict, key: Optional[str] = None) -> None:
-    """One-way push to the reps' CRM view. Postgres-free: the event is the contract."""
-    cfg = await integrations()
-    if cfg["digiprise_enabled"] and cfg["digiprise_url"]:
-        await enqueue("digiprise", event, data, key)
+    """A lead, reply or suppression event for Digiprise, through the one Digiprise connection (crm_push.event)."""
+    import crm_push
+    await crm_push.event(event, data, key)
 
 
 async def _deliver(client: httpx.AsyncClient, item: dict, cfg: dict) -> str:
@@ -127,15 +166,9 @@ async def _deliver(client: httpx.AsyncClient, item: dict, cfg: dict) -> str:
         r = await client.post(url, json={"text": payload.get("text", "")}, timeout=20)
         r.raise_for_status()
         return "sent"
-    if target == "digiprise":
-        if not cfg["digiprise_url"]:
-            return "skipped"
-        headers = {"Content-Type": "application/json", "Idempotency-Key": item.get("key") or item["id"]}
-        if os.environ.get("DIGIPRISE_TOKEN"):
-            headers["Authorization"] = f"Bearer {os.environ['DIGIPRISE_TOKEN']}"
-        r = await client.post(cfg["digiprise_url"], json={"event": item["event"], "data": payload, "id": item["id"], "sent_at": now_iso()}, headers=headers, timeout=30)
-        r.raise_for_status()
-        return "sent"
+    if target == "digiprise":  # records and events, through the one Digiprise connection
+        import crm_push
+        return await crm_push.deliver(item)
     if target == "email":
         from emailer import email_provider, send_email
         if not email_provider() or not payload.get("to"):
@@ -151,6 +184,18 @@ async def _deliver(client: httpx.AsyncClient, item: dict, cfg: dict) -> str:
         if not linkedin.ready():
             return "skipped"
         await linkedin.blacklist(payload["linkedin_url"])
+        return "sent"
+    if target == "instantly_remove":  # a pause or stop in MarkHub: out of the Instantly campaign
+        if not os.environ.get("INSTANTLY_API_KEY"):
+            return "skipped"
+        from outbound import instantly_remove_lead
+        await instantly_remove_lead(payload["email"], payload.get("campaign"))
+        return "sent"
+    if target == "dripify_remove":
+        import linkedin
+        if not linkedin.ready():
+            return "skipped"
+        await linkedin.remove(payload["linkedin_url"], payload.get("campaign"))
         return "sent"
     if target == "instantly_delete":
         from outbound import instantly_delete_lead
@@ -174,15 +219,28 @@ async def process_outbox(limit: int = 50) -> dict:
                 continue
             try:
                 result = await _deliver(client, item, cfg)
-                await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"status": result, "done_at": now_iso(), "attempts": item["attempts"] + 1}})
+                await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"status": result, "done_at": now_iso(), "attempts": item["attempts"] + 1},
+                                                                       "$unset": {"error": ""}})
                 counts[result] = counts.get(result, 0) + 1
             except Exception as exc:  # noqa: BLE001 - any receiver failure is retried
+                import crm_push
+                if isinstance(exc, crm_push.Wait):  # not a failure: something it needs comes first
+                    nxt = (datetime.now(timezone.utc) + timedelta(seconds=exc.seconds)).isoformat()
+                    await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"error": str(exc)[:300], "next_attempt_at": nxt, "lease_until": None}})
+                    counts["waiting"] = counts.get("waiting", 0) + 1
+                    continue
                 n = item["attempts"] + 1
-                if n >= len(RETRY_MINUTES) + 1:
-                    await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"status": "failed", "attempts": n, "error": str(exc)[:300], "done_at": now_iso()}})
+                gone = "dead_letter" if item["target"] == "digiprise" else "failed"
+                if isinstance(exc, Permanent) or n >= len(RETRY_MINUTES) + 1:
+                    await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"status": gone, "attempts": n, "error": str(exc)[:300], "done_at": now_iso()}})
                     counts["failed"] += 1
+                    if gone == "dead_letter":
+                        counts["dead_letter"] = counts.get("dead_letter", 0) + 1
                 else:
-                    nxt = (datetime.now(timezone.utc) + timedelta(minutes=RETRY_MINUTES[n - 1])).isoformat()
+                    wait = RETRY_MINUTES[n - 1] * 60
+                    if isinstance(exc, RetryLater) and exc.seconds:
+                        wait = max(wait, exc.seconds)
+                    nxt = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat()
                     await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"attempts": n, "error": str(exc)[:300], "next_attempt_at": nxt, "lease_until": None}})
                     counts["retry"] += 1
     return counts
@@ -206,8 +264,9 @@ async def alert(code: str, message: str, *, channel: str = "watchdog", severity:
     return True
 
 
-async def watchdog() -> list:
-    """Health checks; each failing check raises a deduplicated alert."""
+async def watchdog(ping: bool = False) -> list:
+    """Health checks; each failing check raises a deduplicated alert. Only the scheduled tick pings the dead-man's
+    switch (ping=True): opening the Health page must never keep it green while the loop is dead."""
     db = _db()
     checks = []
 
@@ -220,7 +279,7 @@ async def watchdog() -> list:
         last_run("radar_daily", None), last_run("radar_daily"), db.settings.find_one({"key": "outbound"}, {"_id": 0}), last_run("outbound_tick"),
         db.companies.count_documents({"strength": "Strong", "owner": {"$in": [None, ""]}, "created_at": {"$lte": _ago(24)}, "excluded_reason": None}),
         db.companies.count_documents({"route_basis": "needs_routing", "strength": {"$in": ["Strong", "Medium"]}}),
-        db.ops_outbox.count_documents({"status": "failed", "done_at": {"$gte": _ago(24)}}))
+        db.ops_outbox.count_documents({"status": {"$in": ["failed", "dead_letter"]}, "done_at": {"$gte": _ago(24)}}))
     out = out or {}
     if collect:
         fresh = bool(good and good["started_at"] >= _ago(26))
@@ -276,7 +335,8 @@ async def watchdog() -> list:
     if budget:
         calls = await db.llm_calls.count_documents({"at": {"$gte": _ago(24)}})
         await check("llm_budget", calls <= budget, "Model calls (24h)", f"{calls} of a {budget} daily budget")
-    await _deadman()
+    if ping:
+        await _deadman()
     return checks
 
 
@@ -346,7 +406,7 @@ async def tick(jobs: tuple = ("outbox", "outbound", "watchdog")) -> dict:
         out["outbound"] = await outbound.tick()
     if "watchdog" in jobs:
         async with run("watchdog") as r:
-            checks = await watchdog()
+            checks = await watchdog(ping=True)
             r["counts"] = {"failing": sum(1 for c in checks if not c["ok"])}
         out["watchdog"] = r["counts"]
     return out
@@ -384,6 +444,10 @@ async def breathe(every_ms: float = 50) -> None:
         _last_yield = _t.monotonic()
 
 
+# Who starts the scheduled daily run: the ops loop ("schedule"), the CLI ("scheduler"), older records ("system" or none).
+SCHEDULED_BY = ("schedule", "scheduler", "system")
+SCHEDULED_RUN = {"$or": [{"by": {"$in": list(SCHEDULED_BY)}}, {"by": {"$exists": False}}]}
+RADAR_LEASE_KEY = "radar_run_lease"
 RADAR_ALERT_AFTER = 3  # interruptions in one day before the watchdog says so (the run still resumes and completes)
 RADAR_STALE = timedelta(minutes=15)  # no heartbeat for this long: the run was cut off and is resumed
 _radar_task: Optional[asyncio.Task] = None
@@ -409,7 +473,8 @@ async def radar_due(now: Optional[datetime] = None) -> bool:
     slot = radar_slot(now)
     if slot is None:
         return False
-    last = await _db().ops_runs.find_one({"job": "radar_daily", "started_at": {"$gte": slot.isoformat()}}, {"_id": 0, "status": 1, "started_at": 1, "heartbeat_at": 1},
+    # Only the scheduled run counts: a "Run now" (by a person, without the digest) never takes the day's slot.
+    last = await _db().ops_runs.find_one({"job": "radar_daily", "started_at": {"$gte": slot.isoformat()}, **SCHEDULED_RUN}, {"_id": 0, "status": 1, "started_at": 1, "heartbeat_at": 1},
                                          sort=[("started_at", -1)])
     if not last:
         return True
@@ -420,7 +485,7 @@ async def radar_due(now: Optional[datetime] = None) -> bool:
     beat = last.get("heartbeat_at") or last["started_at"]
     if beat >= (now - RADAR_STALE).isoformat():
         return False
-    cut = await _db().ops_runs.count_documents({"job": "radar_daily", "status": {"$in": ["running", "interrupted"]}, "started_at": {"$gte": slot.isoformat()}})
+    cut = await _db().ops_runs.count_documents({"job": "radar_daily", "status": {"$in": ["running", "interrupted"]}, "started_at": {"$gte": slot.isoformat()}, **SCHEDULED_RUN})
     if cut >= RADAR_ALERT_AFTER:
         await alert("radar_interrupted", f"The daily Radar run has been interrupted {cut} times today (the instance restarted mid-run). It keeps "
                                          "resuming from where it stopped and will complete; if this repeats daily, move the run to GitHub Actions (docs/GO-LIVE.md).",
@@ -428,10 +493,40 @@ async def radar_due(now: Optional[datetime] = None) -> bool:
     return True
 
 
+async def take_radar_lease(run_id: str) -> bool:
+    """One Radar run at a time across processes and triggers (the schedule, "Run now", the CLI): a lease in settings,
+    renewed by the run's heartbeat and released when it ends. A lease nobody renewed for RADAR_STALE is free again."""
+    now = datetime.now(timezone.utc)
+    until = (now + RADAR_STALE).isoformat()
+    res = await _db().settings.update_one({"key": RADAR_LEASE_KEY, "$or": [{"holder": None}, {"holder": run_id}, {"until": {"$lt": now.isoformat()}}]},
+                                          {"$set": {"holder": run_id, "until": until}})
+    if res.matched_count:
+        return True
+    if not await _db().settings.find_one({"key": RADAR_LEASE_KEY}, {"_id": 1}):
+        await _db().settings.update_one({"key": RADAR_LEASE_KEY}, {"$setOnInsert": {"key": RADAR_LEASE_KEY}, "$set": {"holder": run_id, "until": until}}, upsert=True)
+        doc = await _db().settings.find_one({"key": RADAR_LEASE_KEY}, {"_id": 0, "holder": 1})
+        return (doc or {}).get("holder") == run_id
+    return False
+
+
+async def release_radar_lease(run_id: str) -> None:
+    await _db().settings.update_one({"key": RADAR_LEASE_KEY, "holder": run_id}, {"$set": {"holder": None, "until": None}})
+
+
+async def radar_lease_holder() -> Optional[str]:
+    """The id of the Radar run holding a live lease, or None."""
+    doc = await _db().settings.find_one({"key": RADAR_LEASE_KEY}, {"_id": 0}) or {}
+    if doc.get("holder") and (doc.get("until") or "") >= now_iso():
+        return doc["holder"]
+    return None
+
+
 async def radar_schedule() -> bool:
     """Start the daily Radar run in the background when it's due. True when one was started."""
     global _radar_task
     if (_radar_task and not _radar_task.done()) or not await radar_due():
+        return False
+    if await radar_lease_holder():  # a "Run now" is live: the scheduled run starts once it has finished
         return False
     import radar_run
 
@@ -467,6 +562,18 @@ async def background_loop() -> None:
             await crm.resume_imports()
         except Exception:  # noqa: BLE001
             logger.exception("CRM import resume failed")
+        if n % 5 == 4:
+            try:  # CRM signals, time-based notifications, weekly forecast snapshot, daily digest (crm_work.py)
+                import crm_work
+                await crm_work.maintain()
+            except Exception:  # noqa: BLE001
+                logger.exception("CRM work upkeep failed")
+        if n % 10 == 3:
+            try:  # CRM weighting: the one-time migration, then the nightly learned rep factors (crm_deals.py)
+                import crm_deals
+                await crm_deals.maintain()
+            except Exception:  # noqa: BLE001
+                logger.exception("CRM weighting upkeep failed")
         try:  # move uploaded files out of the database into file storage, when connected (filestore.py)
             import filestore
             if await filestore.restore():  # first finish putting records back after a rescue
@@ -479,6 +586,13 @@ async def background_loop() -> None:
                 await storage.housekeep()
             except Exception:  # noqa: BLE001
                 logger.exception("storage clean-up failed")
+        if n % 10 == 7:
+            try:  # replies and delivery reports from the SMTP reply mailbox, when IMAP is set up (inbound_email.py)
+                import inbound_email
+                if inbound_email.imap_ready():
+                    await inbound_email.poll_imap()
+            except Exception:  # noqa: BLE001
+                logger.exception("reply mailbox read failed")
         if n % 5 == 2:
             try:  # Digiprise pull, when the connection is on and its interval has passed (crm_sync.py)
                 import crm_sync
@@ -519,7 +633,7 @@ async def health():
     db = _db()
     checks, runs, pending, failed, alerts, links = await asyncio.gather(
         watchdog(), db.ops_runs.find({}, {"_id": 0, "notes": 0}).sort("started_at", -1).to_list(40), db.ops_outbox.count_documents({"status": "pending"}),
-        db.ops_outbox.count_documents({"status": "failed"}), db.ops_alerts.find({}, {"_id": 0}).sort("created_at", -1).to_list(20), integrations())
+        db.ops_outbox.count_documents({"status": {"$in": ["failed", "dead_letter"]}}), db.ops_alerts.find({}, {"_id": 0}).sort("created_at", -1).to_list(20), integrations())
     return {"checks": checks, "runs": runs, "outbox": {"pending": pending, "failed": failed}, "alerts": alerts, "integrations": links}
 
 
@@ -537,9 +651,16 @@ async def list_outbox(status: Optional[str] = None, limit: int = Query(50, le=20
 
 @router.post("/outbox/{item_id}/retry", dependencies=[admin_only])
 async def retry_outbox(item_id: str):
-    res = await _db().ops_outbox.update_one({"id": item_id}, {"$set": {"status": "pending", "next_attempt_at": now_iso(), "attempts": 0}})
+    """Send a failed delivery again. Only a failed one (or a Digiprise dead letter): an item already sent or skipped
+    is never resent, and a pending one is already on its way."""
+    res = await _db().ops_outbox.update_one({"id": item_id, "status": {"$in": ["failed", "dead_letter"]}},
+                                            {"$set": {"status": "pending", "next_attempt_at": now_iso(), "attempts": 0, "lease_until": None},
+                                             "$unset": {"done_at": ""}})
     if not res.matched_count:
-        raise HTTPException(status_code=404, detail="Delivery not found")
+        item = await _db().ops_outbox.find_one({"id": item_id}, {"_id": 0, "status": 1})
+        if not item:
+            raise HTTPException(status_code=404, detail="Delivery not found")
+        raise HTTPException(status_code=409, detail=f"This delivery is {item.get('status')}: only failed deliveries can be retried.")
     return await process_outbox()
 
 
@@ -551,9 +672,9 @@ class IntegrationsIn(BaseModel):
 
 @router.get("/integrations")
 async def get_integrations():
-    return {**await integrations(), "env": {
+    return {**await integrations(), "digiprise_moved": "Digiprise is set up in one place now: Settings > Digiprise connection", "env": {
         "instantly": bool(os.environ.get("INSTANTLY_API_KEY")), "instantly_webhook_secret": bool(os.environ.get("INSTANTLY_WEBHOOK_SECRET")),
-        "digiprise_token": bool(os.environ.get("DIGIPRISE_TOKEN")), "reacher": bool(os.environ.get("REACHER_URL")),
+        "digiprise_token": bool(os.environ.get("DIGIPRISE_API_TOKEN") or os.environ.get("DIGIPRISE_TOKEN")), "reacher": bool(os.environ.get("REACHER_URL")),
         "crustdata": bool(os.environ.get("CRUSTDATA_API_KEY")), "ops_token": bool(os.environ.get("OPS_TOKEN")),
     }}
 
@@ -564,7 +685,13 @@ async def put_integrations(body: IntegrationsIn):
     for url in [u for u in slack.values() if u] + ([body.digiprise_url] if body.digiprise_url else []):
         if not url.startswith("https://"):
             raise HTTPException(status_code=422, detail="Webhook addresses must start with https://")
-    await _db().settings.update_one({"key": "integrations"}, {"$set": {"slack": slack, "digiprise_url": body.digiprise_url, "digiprise_enabled": body.digiprise_enabled, "updated_at": now_iso()}}, upsert=True)
+    await _db().settings.update_one({"key": "integrations"}, {"$set": {"slack": slack, "updated_at": now_iso()}}, upsert=True)
+    if body.digiprise_url is not None or "digiprise_enabled" in body.model_fields_set:
+        # Older screens still send the Digiprise fields: they land on the one Digiprise connection (events address).
+        sets = {"push_events": body.digiprise_enabled}
+        if body.digiprise_url is not None:
+            sets["events_url"] = body.digiprise_url.rstrip("/")
+        await _db().settings.update_one({"key": "digiprise_connection"}, {"$set": sets}, upsert=True)
     return await get_integrations()
 
 

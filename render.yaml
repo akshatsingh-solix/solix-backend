@@ -14,6 +14,9 @@ services:
         value: solix
       - key: JWT_SECRET
         generateValue: true
+      # Encrypts stored secrets; its own value so rotating JWT_SECRET never breaks the Digiprise or file-storage keys.
+      - key: MARKHUB_SECRET_KEY
+        generateValue: true
       - key: ADMIN_EMAIL
         sync: false
       - key: ADMIN_PASSWORD
@@ -126,6 +129,17 @@ services:
         sync: false
       - key: DRIPIFY_WEBHOOK_SECRET
         generateValue: true
+      # Bounces and replies for SMTP/Resend mail: Resend's signing secret, an inbound-mail hook, or IMAP.
+      - key: RESEND_WEBHOOK_SECRET
+        sync: false
+      - key: INBOUND_EMAIL_SECRET
+        generateValue: true
+      - key: IMAP_HOST
+        sync: false
+      - key: IMAP_USER
+        sync: false
+      - key: IMAP_PASSWORD
+        sync: false
       - key: SEAMLESS_API_KEY
         sync: false
       # Watchdog: external dead-man's switch; signing key for AI tool dry-run confirmations.
@@ -225,6 +239,9 @@ services:
         sync: false
       - key: HF_TOKEN
         sync: false
+      - key: DIGIPRISE_BASE_URL
+        sync: false
+      # Deprecated fallbacks for the lead events URL and token: use Settings > Digiprise connection.
       - key: DIGIPRISE_URL
         sync: false
       - key: DIGIPRISE_TOKEN

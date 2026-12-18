@@ -1,6 +1,7 @@
 import asyncio
 import csv
 import io
+import re
 from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Literal
 
@@ -28,10 +29,18 @@ def _query(type: Optional[str], q: Optional[str], status: Optional[str] = None, 
         clauses.append({"$or": [{"status": {"$exists": False}}, {"status": "new"}]} if status == "new" else {"status": status})
     if owner and owner != "all":
         clauses.append({"$or": [{"owner": {"$exists": False}}, {"owner": None}, {"owner": ""}]} if owner == "unassigned" else {"owner": owner})
-    if q:
-        rx = {"$regex": q.strip(), "$options": "i"}
+    if q and q.strip():
+        rx = {"$regex": re.escape(q.strip()[:200]), "$options": "i"}  # typed text, never a pattern
         clauses.append({"$or": [{"name": rx}, {"email": rx}, {"company": rx}, {"message": rx}, {"interest": rx}, {"role": rx}, {"resource": rx}, {"notes": rx}, {"owner": rx}]})
     return {"$and": clauses} if clauses else {}
+
+
+def csv_safe(v):
+    """A cell a spreadsheet would run as a formula (visitor-typed fields can start with = + - @, or a tab or carriage
+    return before one) is prefixed with a quote, so it is shown as text."""
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + v
+    return v
 
 
 @router.get("/stats")
@@ -82,7 +91,7 @@ async def export_submissions(type: Optional[str] = None, q: Optional[str] = None
     writer.writeheader()
     for d in docs:
         d.setdefault("status", "new")
-        writer.writerow({k: d.get(k, "") for k in CSV_FIELDS})
+        writer.writerow({k: csv_safe(d.get(k, "")) for k in CSV_FIELDS})
     buf.seek(0)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M")
     return StreamingResponse(iter([buf.getvalue()]), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="solix-leads-{stamp}.csv"'})
@@ -120,8 +129,12 @@ async def update_submission(submission_id: str, body: LeadUpdate):
 @router.post("/submissions/{submission_id}/internal", dependencies=[Depends(require_roles("admin", "sales"))])
 async def set_submission_internal(submission_id: str, body: internal_traffic.FlagIn, user: dict = Depends(get_current_admin)):
     """Mark a form submission's person internal or not; with a lead behind it, the whole lead follows."""
+    if not await db.submissions.find_one({"id": submission_id}, {"_id": 1}):
+        raise HTTPException(status_code=404, detail="Submission not found")
     await internal_traffic.clear("submission", submission_id, internal=body.internal, by=user["email"])
     res = await db.submissions.find_one({"id": submission_id}, {"_id": 0})
+    if not res:
+        raise HTTPException(status_code=404, detail="Submission not found")
     res.setdefault("status", "new")
     return res
 
@@ -190,7 +203,7 @@ async def list_notifications(limit: int = Query(20, le=100)) -> List[dict]:
 async def list_chats(page: int = Query(1, ge=1), page_size: int = Query(25, ge=1, le=100), q: Optional[str] = None,
                      mode: str = Depends(internal_traffic.view_mode)):
     """One row per conversation, newest first, with whether it produced a lead."""
-    match = {"content": {"$regex": q.strip(), "$options": "i"}} if q and q.strip() else {}
+    match = {"content": {"$regex": re.escape(q.strip()[:200]), "$options": "i"}} if q and q.strip() else {}
     pipeline = [
         {"$match": internal_traffic.scoped(match, mode)},
         {"$sort": {"created_at": 1}},

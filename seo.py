@@ -470,17 +470,29 @@ async def discover(body: SyncBody):
 CACHE_TTL = timedelta(days=7)
 
 
-async def _cached(kind: str, key: str, fetch):
+def may_spend(user: Optional[dict]) -> bool:
+    """Only admins and editors start paid Semrush calls or outside fetches; others read what is cached."""
+    return (user or {}).get("role", "admin") in ("admin", "editor")
+
+
+NOT_CACHED = "Not looked up yet. An editor or admin can open this once to fetch it."
+
+
+async def _cached(kind: str, key: str, fetch, user: Optional[dict] = None):
     doc = await db.seo_cache.find_one({"kind": kind, "key": key}, {"_id": 0})
     if doc and doc.get("at", "") > (datetime.now(timezone.utc) - CACHE_TTL).isoformat():
         return doc["data"]
+    if not may_spend(user):  # read-only staff never spend units: an older copy if there is one, else nothing
+        if doc:
+            return doc["data"]
+        raise HTTPException(status_code=403, detail=NOT_CACHED)
     data = await fetch()
     await db.seo_cache.replace_one({"kind": kind, "key": key}, {"kind": kind, "key": key, "at": now_iso(), "data": data}, upsert=True)
     return data
 
 
 @router.get("/url")
-async def url_performance(url: str = Query(..., max_length=1000), geo: str = Query("us", pattern=r"^[a-z]{2}$")):
+async def url_performance(url: str = Query(..., max_length=1000), geo: str = Query("us", pattern=r"^[a-z]{2}$"), user: dict = Depends(get_current_admin)):
     """Keywords one page ranks for (CMS drill-down, cached for a week)."""
     async def fetch():
         async with httpx.AsyncClient(headers=UA) as client:
@@ -491,11 +503,11 @@ async def url_performance(url: str = Query(..., max_length=1000), geo: str = Que
                 raise semrush_http_error(e)
         return [{"keyword": r["Ph"], "position": _num(r["Po"]), "volume": _num(r["Nq"]) or 0, "cpc": _num(r["Cp"]) or 0, "traffic_pct": _num(r["Tr"]) or 0, "kd": _num(r["Kd"]), "trend": [float(x) for x in (r["Td"] or "").split(",") if x.strip()]} for r in rows]
 
-    return {"url": url, "geo": geo, "keywords": await _cached("url", f"{geo}|{url}", fetch)}
+    return {"url": url, "geo": geo, "keywords": await _cached("url", f"{geo}|{url}", fetch, user)}
 
 
 @router.get("/keyword")
-async def keyword_detail(phrase: str = Query(..., max_length=200), geo: str = Query("us", pattern=r"^[a-z]{2}$")):
+async def keyword_detail(phrase: str = Query(..., max_length=200), geo: str = Query("us", pattern=r"^[a-z]{2}$"), user: dict = Depends(get_current_admin)):
     """Who ranks on page one for a keyword, plus related questions to answer."""
     async def fetch():
         async with httpx.AsyncClient(headers=UA) as client:
@@ -512,7 +524,7 @@ async def keyword_detail(phrase: str = Query(..., max_length=200), geo: str = Qu
             "questions": [{"question": r["Ph"], "volume": _num(r["Nq"]) or 0, "kd": _num(r["Kd"])} for r in questions],
         }
 
-    return {"phrase": phrase, "geo": geo, **await _cached("keyword", f"{geo}|{phrase.lower()}", fetch)}
+    return {"phrase": phrase, "geo": geo, **await _cached("keyword", f"{geo}|{phrase.lower()}", fetch, user)}
 
 
 # --- Hot topics ---------------------------------------------------------------
@@ -626,9 +638,13 @@ async def gather_topic(client, q: str, brands: Optional[Dict[str, str]] = None, 
 
 
 @router.get("/topics")
-async def topics(refresh: bool = False):
+async def topics(refresh: bool = False, user: dict = Depends(get_current_admin)):
+    doc = await db.seo_cache.find_one({"kind": "topics", "key": "all"}, {"_id": 0})
+    if not may_spend(user):  # read-only staff see the last fetch; they never start the outside fetches
+        if doc:
+            return doc["data"]
+        raise HTTPException(status_code=403, detail=NOT_CACHED)
     if not refresh:
-        doc = await db.seo_cache.find_one({"kind": "topics", "key": "all"}, {"_id": 0})
         if doc and doc["at"] > (datetime.now(timezone.utc) - timedelta(hours=6)).isoformat():
             return doc["data"]
     cfg = await load_config()

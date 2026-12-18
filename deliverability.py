@@ -42,7 +42,8 @@ def idem_key(enrollment_id: str, step: int) -> str:
 
 def instantly_key(campaign: str, contact_id: str, enrollment: dict) -> str:
     """Deterministic per campaign, contact and approved content: a retry is recognised, an edited draft is not."""
-    digest = hashlib.sha256("|".join([campaign, contact_id, enrollment["id"], enrollment.get("opener") or "",
+    digest = hashlib.sha256("|".join([campaign, contact_id, enrollment["id"], enrollment.get("opener") or "", str(enrollment.get("step_index") or 0),
+                                      enrollment.get("provider_removed_at") or "",
                                       *[s.get("subject", "") + s.get("body", "") for s in enrollment.get("steps") or []]]).encode()).hexdigest()
     return f"solix-{digest[:48]}"
 
@@ -56,7 +57,7 @@ def domain_of(address: Optional[str]) -> Optional[str]:
 async def claim_send(doc: dict) -> Optional[dict]:
     """Insert the send row before the provider call. Returns None when this step already has a row that isn't a
     clean failure (it went out, or might have): the caller must not send."""
-    doc = {**doc, "idem_key": idem_key(doc["enrollment_id"], doc["step"]), "status": "sending", "created_at": now_iso()}
+    doc = {**doc, "idem_key": doc.get("idem_key") or idem_key(doc["enrollment_id"], doc["step"]), "status": "sending", "created_at": now_iso()}
     try:
         await _db().sends.insert_one(dict(doc))
         return doc
@@ -68,6 +69,11 @@ async def claim_send(doc: dict) -> Optional[dict]:
         # The provider refused it last time (nothing went out): this attempt may proceed, on the same row.
         await _db().sends.update_one({"idem_key": doc["idem_key"], "status": "failed"}, {"$set": {"status": "sending", "retry_at": now_iso(), "id": doc["id"]}})
         return {**prior, **doc}
+    if prior and prior.get("status") == "simulated" and doc.get("provider") not in (None, "dry_run"):
+        # A dry-run step reached nobody: once sending is live the real send takes its row.
+        res = await _db().sends.update_one({"idem_key": doc["idem_key"], "status": "simulated"},
+                                           {"$set": {k: v for k, v in doc.items() if k != "idem_key"}, "$unset": {"done_at": "", "provider_ref": ""}})
+        return doc if res.modified_count else None
     return None
 
 
