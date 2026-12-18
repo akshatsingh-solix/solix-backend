@@ -71,8 +71,10 @@ Who sees which deals: per role and per person (all / their team / their own), Se
 * **EchoLocate (G1):** open deal, existing customer, or a loss within the cooling-off days blocks automated outreach.
 * **Radar routing:** the Digiprise owner wins when that person is active.
 * **Leads and accounts:** the lead and account drawers show the CRM company, deals and owner.
-* **Home:** reps and managers see their pipeline, deals closing this quarter, overdue deals and the week's moves.
-* **Sol tools (MCP):** read-only `crm_overview`, `crm_deals_search`, `crm_deal_get`, `crm_compare`, `crm_movement`, `crm_lookup`.
+* **Home:** reps and managers see their pipeline, deals closing this quarter, overdue deals and the week's moves; executives
+  get the same card with quota pace.
+* **Sol tools (MCP):** read-only `crm_overview`, `crm_deals_search`, `crm_deal_get`, `crm_compare`, `crm_movement`, `crm_lookup`,
+  `crm_forecast`, `crm_quota_pace`, `crm_signals`, `crm_account_get`, `crm_contact_get`, `crm_pipeline_board`.
 * **Go-live:** readiness checks CRM data is loaded and the sync is healthy.
 
 ## Accounts, companies and links
@@ -93,3 +95,30 @@ Who sees which deals: per role and per person (all / their team / their own), Se
 
 Code: `crm_model.py` (rules), `crm.py` (API and import), `crm_links.py` (identity, links, accounts, companies, repair),
 `crm_sync.py` (connection), tests in `tests/test_crm.py`, `tests/test_crm_linkage.py` and `tests/test_crm_accounts_links.py`.
+
+## Work, notifications and insights
+
+* **Tasks** (`crm_tasks`): call, email, meeting or to-do, with a due date, priority and owner, on a deal, account or contact.
+  Ticking off a call, email or meeting logs it on the timeline; Undo takes it off again.
+* **Timeline** (`crm_activities`): calls, emails, meetings and notes. Deal notes are written here (older note events were
+  copied in once). EchoLocate emails and replies to the record's people show on the timeline without being copied.
+* **Inbox** (`crm_inbox`, `/api/admin/inbox`): each person sees only their own notifications. Kinds: deal assigned to you,
+  your deal moved by someone else, @mention in a note, task due or overdue, no touch, stalled, close date passed, approval
+  requested or decided, weekly quota pace, Radar intent on your account with an open deal, import or sync finished or
+  failed (admins). One per person, kind and record a day. Each kind can be switched off; a daily email digest is off unless
+  the person switches it on.
+* **Signals** (`crm_signals`, recomputed every few minutes by the ops loop): no touch (Settings: `no_touch_days`, default
+  14), close date passed, slipped twice, single-threaded, missing or unconfirmed product values, discount awaiting
+  approval, stalled (more than twice the stage's median time, and at least 30 days), Radar intent and cross-sell. Each has
+  a one-click action. Dismissed signals stay dismissed while the condition holds; a cleared condition removes the signal.
+* **Insights:** `GET /home?persona=rep|manager|leader`, `/pace`, `/forecast` (weekly snapshots, manager's call),
+  `/board?pipeline=`, `/search?q=`, `POST /query` (the Compare workspace and report builder; `/query/csv`; saved reports
+  store the payload and `GET /reports/{id}/run` runs it in the reader's scope) and `/data-health`.
+* **Metric integrity** (`crm_metrics.py`): every KPI is computed there. Each deal counts once; deals without a stage are
+  held out; legacy deals are left out of trend KPIs; open pipeline leaves out deals whose close date has passed unless
+  included; win rate is by count and by value without no-opp; product-line numbers use line values ("Unassigned" when a
+  deal has none). Every answer carries a `quality` block (included, excluded by reason, assumed USD, unconfirmed lines,
+  ambiguous links).
+
+Code: `crm_work.py` (tasks, timeline, inbox, signals, upkeep), `crm_insights.py` (home, pace, forecast, board, search,
+query, data health), `crm_metrics.py` (the measures). Tests: `tests/test_crm_work.py`.

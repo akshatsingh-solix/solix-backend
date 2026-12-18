@@ -477,3 +477,88 @@ Decisions:
 Real export check (in memory, aggregates only): the import tags 73.5% of deals, and the repair job raises this to 74.9%. The
 job adds 7 products and 9 aliases and leaves 830 deals in the queue (157 have no product named). Deals without lines are
 6.3% of open and won value. 187 deals carry more than one product.
+
+
+### BE3: tasks, activities, inbox, signals, insights, search, Sol tools
+
+API notes for the frontend (all under `/api/admin/crm` unless noted):
+- Modules: `crm_metrics.py` (pure: measures, the §11 rules, the quality block, the generic query), `crm_work.py` (tasks,
+  activities, inbox, signals, `maintain()` for the ops loop), `crm_insights.py` (home, pace, forecast, board, search, query,
+  data health). Their routers are included before `crm.router`; the inbox router has prefix `/api/admin/inbox`.
+- Tasks: `GET /tasks?status=open|done|all&owner=me|all|<email>&due=overdue|today|week|later|none&deal_id|company_id|contact_id`
+  returns `{tasks[{..., bucket, deal_name?, company_name?, contact_name?}], counts{overdue,today,week,later,none,done}, today}`.
+  `POST /tasks` (201; owner defaults to you; reps can assign to themselves and their team only), `PATCH /tasks/{id}`
+  (`status: done|open` is tick/Undo; `outcome` goes on the logged activity), `DELETE /tasks/{id}` (204).
+- Activities: `POST /activities {type: call|email|meeting|note, text, at?, outcome?, duration_min?, deal_id|company_id|contact_id}`
+  (201; `@person@company.com` in the text notifies them). `GET /activities?deal_id|company_id|contact_id` is the timeline:
+  rows have `source: markhub|echolocate`; EchoLocate rows are `read_only` with `direction: out|in`. Without an entity it is
+  the scoped feed. `GET /activities/summary?days=30` gives `by_type` and `by_person`.
+- Inbox: `GET /api/admin/inbox?since=&unread=&limit=` returns `{items[{id, kind, kind_label, title, body, link, entity, at,
+  read, read_at?}], unread, now}`; poll with `since=<now from the last answer>`. `GET /count`, `POST /read {ids}|{all:true}`,
+  `GET|PUT /prefs {kinds:{kind: bool}, digest: bool}` (GET returns `kinds{kind:{label,on}}`). Links in items point at
+  `/admin/crm/deals/:id`, `/admin/crm/accounts/:id`, `/admin/crm/contacts/:id` or `/admin/crm/tasks?task=`.
+- Signals: `GET /signals?status=open|done|dismissed|all&kind=risk|opportunity&rule=&deal_id=&company_id=&mine=` returns
+  `{signals[{id, key, rule, kind, title, reason, entity, deal_id?, deal_name?, company_id, company_name, owner, owner_email?,
+  value, stage, pipeline, status, action}], by_rule, rules}`. `action = {type: create_task|log_activity|edit_field|add_lines|
+  review_lines|approval|open|create_deal, label, method?, path?, body?, field?, link?, alt?}`: the UI runs `method path body`
+  (or opens `link`). `PATCH /signals/{id} {status: open|done|dismissed, note?}`.
+- `GET /home?persona=rep|manager|leader&period=&pipeline=&exclude_partner=`: `{persona, scope, period, pace, kpis{won, open,
+  weighted, commit, best_case, pipeline, coverage, win_rate, cycle_days, avg_deal, needed_per_week, overdue}` (each `{value,
+  previous?, delta?, delta_pct?, spark?}`), `closing_this_month, deals_that_need_you, leaderboard, stage_conversion, quality}`;
+  rep adds `tasks{overdue,today,week}, new_for_you, mini_board, hottest_contacts`; manager and leader add `reps,
+  recent_results`; leader adds `bookings{period,year}, revenue_12m, pipeline_by_stage, bookings_by_family,
+  bookings_by_region, movement (weighted waterfall), top_deals (with risks), customer_health`. Persona defaults from the
+  person's dashboard. `period` takes this_quarter (default), next_quarter, this_month, this_year, ytd, 2026-Q4, 2026-11 or 2026.
+- `GET /pace?period=&persona=&owner=` (pace plus `reps[]` attainment), `GET /forecast?period=&pipeline=&owner=&family=
+  &include_overdue=` (`cards, by_month, by_rep (with call), by_family, snapshots, quality`), `PUT /forecast/call {owner,
+  period: YYYY-Qn, amount|null, note?}` (the rep's manager or an admin; history kept), `GET /board?pipeline=&owner=&family=&q=
+  &closed_days=30` (`columns[{key,label,group,pct,count,amount,weighted,deals[card with risks]}]`), `GET /search?q=&types=
+  deal,account,company,contact` (scoped; q at least 2 characters), `GET /data-health` (`items[{key,label,value,total,pct,
+  good,fix{label,link}}]`).
+- Generic query: `POST /query` with `{measures[], group_by, split_by?, filters{field: [values] | {in|not_in: [..]} |
+  {gte,lte}}, date_basis: closed_on|created_date|close_date|entered_stage_date, date_range{preset|start,end}, compare[{label?,
+  shift: prev|yoy | filters | date_basis | date_range}] (max 3), conversion{from,to}?, options{include_legacy,
+  include_overdue, exclude_partner, confirmed_only}, sort?, limit?}`. Measures: count, amount, weighted, open, open_count,
+  won, won_count, lost, lost_count, no_opp_count, win_rate, win_rate_value, avg_deal, cycle_days, arr, overdue,
+  pipeline_created, slipped, slipped_count, conversion, coverage. Filters: pipeline, stage_group, stage, owner, team, region,
+  country, family, product, deal_type, source, forecast_category, company_id, quality, license_type, deployment,
+  owner_active, legacy, amount and days_in_stage (ranges). Returns `{measures[{key,label,money,rate}], panes[{label, period,
+  filters, totals, quality}], rows[{key,label,values,compare[],deltas[{measure:{abs,pct,significant}}]}], totals, deltas,
+  quality, payload}`. `POST /query/csv` gives the same as CSV. Reports accept `query` (the payload); `GET
+  /reports/{id}/run?format=json|csv` runs it in the reader's scope.
+- `GET /analytics` is now a wrapper over the metrics module: it adds `quality` (and `compare_quality`), and
+  `include_overdue` (default false: open deals with a past close date are left out of open pipeline and counted as
+  `overdue_amount`/`overdue_count`). Deals without a stage are no longer counted in analytics rows.
+- Settings add `no_touch_days` (default 14). Users carry `inbox_prefs` (only kinds switched off) and `inbox_digest`.
+- New collections: crm_tasks, crm_activities, crm_inbox (indexes now created), crm_signals, crm_forecast_snapshots,
+  crm_forecast_calls. The ops loop calls `crm_work.maintain()` every 5 minutes.
+
+Decisions:
+- Legacy deals (created before the cut-off) are left out of home, pace, forecast and signals (trend KPIs). The generic query
+  and Analytics keep them by default (`options.include_legacy`, history views) and say so in the quality block.
+- "Stalled beyond the pipeline median" = more than twice the median days in that stage for open deals of the same
+  pipeline (at least 5 deals), and at least 30 days; with fewer deals the old stalled flag is used.
+- Signals on legacy deals are not raised. The very first signal run seeds quietly (no notifications), so nobody gets a flood
+  on day one; after that a new signal notifies its owner for no touch, stalled, close date passed and Radar intent.
+- "No touch" counts activities, MarkHub and Digiprise changes (events), the deal's last activity date, its created date
+  and the day it entered its stage.
+- Conversion between two stages uses how far each deal got: current stage for open deals, won counts as reaching every
+  stage, lost deals count only when `max_stage_order` is known (imports do not carry it).
+- Quotas for any range are prorated from the periods they were set for (quarter, month or year), whole-business quotas only.
+- Deal assignment and "moved by someone else" notify at once for MarkHub edits; owner changes brought by imports or the
+  Digiprise sync notify through the ops loop. Import/sync results are read from `crm_imports` and the connection state,
+  so the import and sync code is unchanged.
+- `people_map` reads the editable roster (`settings.territories.roster`, which holds Sales people reporting lines) and the
+  team. People in `former` (handed over or removed) are never active unless they are back on the team; the static atlas
+  departures stay inactive too. Team scope and approval managers use it. Sales people and territory edits now refresh the
+  CRM cache at once.
+- Data health "duplicates" counts deals that share a name and created date (likely duplicates); exact Digiprise-ID
+  duplicates are already counted once.
+- The Compare "account segment" filter is not offered: deals do not carry the account segment yet.
+
+Real export check (deal file only, in memory, aggregates only): of 2,808 deals, 678 (24%) are legacy and 1 has no stage, so
+trend KPIs use 2,129. Won year to date is unchanged; open pipeline is 95.7% of the old figure because 34 open deals with a
+past close date move to "overdue". 23% of counted deals have an assumed USD amount and 73% have unconfirmed inferred lines.
+Closed-no-opportunity is 37% of closed deals and is no longer in the win rate. The first signal run opens about 1,050
+signals (no touch 483, unconfirmed lines 279, single-threaded 181, stalled 75, close date passed 34) in under 2 seconds.
+
