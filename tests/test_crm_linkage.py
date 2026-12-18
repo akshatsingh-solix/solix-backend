@@ -56,30 +56,30 @@ def deal(name, company, stage="Qualified", amount="$100,000", created="Mar 3, 20
 
 def test_F1a_multigeo_with_ids_contact_goes_to_its_own_entity(db):
     imp("company", [
-        {"Company ID": "101", "Company name": "Hitachi Vantara LLC", "Company domain name": "hitachivantara.com", "Country/Region": "United States", "Company owner": "Pat Rep"},
-        {"Company ID": "102", "Company name": "Hitachi Vantara GmbH", "Company domain name": "hitachivantara.com", "Country/Region": "Germany", "Company owner": "Hans Rep"},
+        {"Company ID": "101", "Company name": "Kitachi Ventara LLC", "Company domain name": "kitachiventara.example", "Country/Region": "United States", "Company owner": "Pat Rep"},
+        {"Company ID": "102", "Company name": "Kitachi Ventara GmbH", "Company domain name": "kitachiventara.example", "Country/Region": "Germany", "Company owner": "Hans Rep"},
     ])
-    imp("contact", [{"Contact ID": "c1", "Name": "Anna Weber", "Email": "anna.weber@hitachivantara.com", "Company name": "Hitachi Vantara GmbH",
+    imp("contact", [{"Contact ID": "c1", "Name": "Anna Weber", "Email": "anna.weber@kitachiventara.example", "Company name": "Kitachi Ventara GmbH",
                      "Country": "Germany", "Associated Company ID": "102"}])
-    anna = one(db, "crm_contacts", {"email": "anna.weber@hitachivantara.com"})
+    anna = one(db, "crm_contacts", {"email": "anna.weber@kitachiventara.example"})
     assert anna["company_id"] == one(db, "crm_companies", {"external_id": "102"})["id"], "German contact linked to the US entity (first company on the domain wins)"
 
 
 def test_F1b_multigeo_deal_by_name_goes_to_right_entity(db):
     imp("company", [
-        {"Company ID": "101", "Company name": "Hitachi Vantara LLC", "Company domain name": "hitachivantara.com", "Country/Region": "United States"},
-        {"Company ID": "102", "Company name": "Hitachi Vantara GmbH", "Company domain name": "hitachivantara.com", "Country/Region": "Germany",
+        {"Company ID": "101", "Company name": "Kitachi Ventara LLC", "Company domain name": "kitachiventara.example", "Country/Region": "United States"},
+        {"Company ID": "102", "Company name": "Kitachi Ventara GmbH", "Company domain name": "kitachiventara.example", "Country/Region": "Germany",
          "associateddeals": "1"},
     ])
-    imp("deal", [deal("HV US archive", "Hitachi Vantara LLC")])
-    d = one(db, "crm_deals", {"name": "HV US archive"})
-    assert d["company_id"] == one(db, "crm_companies", {"external_id": "101"})["id"], "US deal linked to GmbH: both strip to key 'hitachi vantara'"
+    imp("deal", [deal("KV US archive", "Kitachi Ventara LLC")])
+    d = one(db, "crm_deals", {"name": "KV US archive"})
+    assert d["company_id"] == one(db, "crm_companies", {"external_id": "101"})["id"], "US deal linked to GmbH: both strip to key 'kitachi ventara'"
 
 
 def test_F1c_multigeo_without_ids_entities_not_collapsed(db):
     c = imp("company", [
-        {"Company name": "Hitachi Vantara LLC", "Company domain name": "hitachivantara.com", "Country/Region": "United States", "Company owner": "Pat Rep"},
-        {"Company name": "Hitachi Vantara GmbH", "Company domain name": "hitachivantara.com", "Country/Region": "Germany", "Company owner": "Hans Rep"},
+        {"Company name": "Kitachi Ventara LLC", "Company domain name": "kitachiventara.example", "Country/Region": "United States", "Company owner": "Pat Rep"},
+        {"Company name": "Kitachi Ventara GmbH", "Company domain name": "kitachiventara.example", "Country/Region": "Germany", "Company owner": "Hans Rep"},
     ])
     rows = find(db, "crm_companies", {})
     assert len(rows) == 2, f"two legal entities collapsed into one record {[(r['name'], r.get('country'), r.get('owner')) for r in rows]}; counts={c}"
@@ -90,8 +90,8 @@ def test_F1c_multigeo_without_ids_entities_not_collapsed(db):
 
 def test_F2_company_key_collision_links_deal_to_wrong_company(db):
     imp("company", [
-        {"Company ID": "201", "Company name": "Apex Group Ltd", "Company domain name": "apexgroup.com", "Country/Region": "Bermuda", "associateddeals": "3"},
-        {"Company ID": "202", "Company name": "Apex Inc.", "Company domain name": "apex.com", "Country/Region": "United States"},
+        {"Company ID": "201", "Company name": "Apex Group Ltd", "Company domain name": "apexgroup.example", "Country/Region": "Bermuda", "associateddeals": "3"},
+        {"Company ID": "202", "Company name": "Apex Inc.", "Company domain name": "apex.example", "Country/Region": "United States"},
     ])
     imp("deal", [deal("Apex Inc retirement", "Apex Inc.")])
     d = one(db, "crm_deals", {"name": "Apex Inc retirement"})
@@ -101,45 +101,45 @@ def test_F2_company_key_collision_links_deal_to_wrong_company(db):
 
 def test_F2b_company_key_mangles_names():
     assert cm.company_key("The Co-operative Bank") == "co operative bank", cm.company_key("The Co-operative Bank")
-    assert cm.company_key("SA Power Networks") != cm.company_key("Power Networks Ltd")
+    assert cm.company_key("SA Flux Networks") != cm.company_key("Flux Networks Ltd")
 
 
 # --- F3 deal company spelled differently: placeholder instead of the real company --------------------------------
 
 def _ibm(db):
-    imp("company", [{"Company ID": "301", "Company name": "International Business Machines Corporation", "Company domain name": "ibm.com",
+    imp("company", [{"Company ID": "301", "Company name": "International Bizness Machinery Corporation", "Company domain name": "ibx.example",
                      "Country/Region": "United States", "Company owner": "Pat Rep"}])
-    imp("contact", [{"Contact ID": "c31", "Name": "John Doe", "Email": "jdoe@ibm.com", "Company name": "IBM"}])
-    imp("deal", [deal("IBM InfoArchive swap", "IBM", **{"Contact Email": "jdoe@ibm.com"})])
+    imp("contact", [{"Contact ID": "c31", "Name": "Jon Doh", "Email": "jdoe@ibx.example", "Company name": "IBX"}])
+    imp("deal", [deal("IBX archive swap", "IBX", **{"Contact Email": "jdoe@ibx.example"})])
 
 
 def test_F3_deal_with_alias_name_creates_placeholder(db):
     _ibm(db)
     real = one(db, "crm_companies", {"external_id": "301"})
-    d = one(db, "crm_deals", {"name": "IBM InfoArchive swap"})
+    d = one(db, "crm_deals", {"name": "IBX archive swap"})
     ph = find(db, "crm_companies", {"created_from": "deal"})
-    assert not ph and d["company_id"] == real["id"], f"deal went to placeholder {[p['name'] for p in ph]}; contact on the deal is at ibm.com"
+    assert not ph and d["company_id"] == real["id"], f"deal went to placeholder {[p['name'] for p in ph]}; contact on the deal is at ibx.example"
 
 
 def test_F3b_placeholder_hides_open_deal_from_echolocate_gate(db):
     _ibm(db)
-    reasons, _ = run(crm.gate_findings("new.prospect@ibm.com", None))
-    assert reasons, "open deal at IBM sits on the domainless placeholder, so outreach to ibm.com is NOT blocked"
+    reasons, _ = run(crm.gate_findings("new.prospect@ibx.example", None))
+    assert reasons, "open deal at IBX sits on the domainless placeholder, so outreach to ibx.example is NOT blocked"
 
 
 def test_F3c_placeholder_survives_when_company_imported_later(db):
-    imp("deal", [deal("Late company deal", "Globex Corporation")])
-    imp("company", [{"Company ID": "302", "Company name": "Globex Corporation", "Company domain name": "globex.com"}])
-    rows = find(db, "crm_companies", {"key": "globex"})
+    imp("deal", [deal("Late company deal", "Globexa Corporation")])
+    imp("company", [{"Company ID": "302", "Company name": "Globexa Corporation", "Company domain name": "globexa.example"}])
+    rows = find(db, "crm_companies", {"key": "globexa"})
     d = one(db, "crm_deals", {"name": "Late company deal"})
     real = one(db, "crm_companies", {"external_id": "302"})
-    assert len(rows) == 1 and d["company_id"] == real["id"], f"{len(rows)} Globex records; deal on {'real' if d['company_id']==real['id'] else 'placeholder'}"
+    assert len(rows) == 1 and d["company_id"] == real["id"], f"{len(rows)} Globexa records; deal on {'real' if d['company_id']==real['id'] else 'placeholder'}"
 
 
 def test_F3d_deal_with_blank_company_but_known_contact_is_orphaned(db):
-    imp("company", [{"Company ID": "303", "Company name": "Acme", "Company domain name": "acme.com"}])
-    imp("contact", [{"Contact ID": "c33", "Name": "Jane Buyer", "Email": "jane@acme.com", "Company name": "Acme"}])
-    imp("deal", [deal("Acme no company col", "", **{"Contact Email": "jane@acme.com"})])
+    imp("company", [{"Company ID": "303", "Company name": "Acme", "Company domain name": "acme.example"}])
+    imp("contact", [{"Contact ID": "c33", "Name": "Jane Buyer", "Email": "jane@acme.example", "Company name": "Acme"}])
+    imp("deal", [deal("Acme no company col", "", **{"Contact Email": "jane@acme.example"})])
     d = one(db, "crm_deals", {"name": "Acme no company col"})
     assert d.get("company_id") == one(db, "crm_companies", {"external_id": "303"})["id"], "deal orphaned although its contact is at Acme"
 
@@ -147,16 +147,16 @@ def test_F3d_deal_with_blank_company_but_known_contact_is_orphaned(db):
 # --- F4 non-Latin (Japan pipeline) names -------------------------------------------------------------------------
 
 def test_F4a_japanese_company_name_deal_orphaned(db):
-    imp("company", [{"Company ID": "401", "Company name": "株式会社日立製作所", "Company domain name": "hitachi.co.jp", "Country/Region": "Japan"}])
-    imp("deal", [deal("日立 アーカイブ", "株式会社日立製作所", **{"Pipeline": "Japan", "Deal Region": "APAC"})])
-    d = one(db, "crm_deals", {"name": "日立 アーカイブ"})
-    assert cm.company_key("株式会社日立製作所") != "", "company_key strips every non-ASCII character -> ''"
+    imp("company", [{"Company ID": "401", "Company name": "株式会社架空製作所", "Company domain name": "kakuu.co.jp", "Country/Region": "Japan"}])
+    imp("deal", [deal("架空 アーカイブ", "株式会社架空製作所", **{"Pipeline": "Japan", "Deal Region": "APAC"})])
+    d = one(db, "crm_deals", {"name": "架空 アーカイブ"})
+    assert cm.company_key("株式会社架空製作所") != "", "company_key strips every non-ASCII character -> ''"
     assert d.get("company_id") == one(db, "crm_companies", {"external_id": "401"})["id"], "Japanese deal has no company and no placeholder"
 
 
 def test_F4b_japanese_contacts_without_email_collapse(db):
-    c = imp("contact", [{"Name": "山田 太郎", "Company name": "株式会社日立製作所", "Job title": "部長"},
-                        {"Name": "佐藤 花子", "Company name": "トヨタ自動車株式会社", "Job title": "課長"}])
+    c = imp("contact", [{"Name": "山田 太郎", "Company name": "株式会社架空製作所", "Job title": "部長"},
+                        {"Name": "佐藤 花子", "Company name": "架空自動車株式会社", "Job title": "課長"}])
     n = run(db.crm_contacts.count_documents({}))
     assert n == 2, f"two different Japanese people merged into {n} record (np key = fingerprint('', '')); counts={c}"
 
@@ -164,32 +164,32 @@ def test_F4b_japanese_contacts_without_email_collapse(db):
 # --- F5 domain handling ------------------------------------------------------------------------------------------
 
 def test_F5a_public_suffix_collapse():
-    assert cm.domain_of("ato.gov.au") == "ato.gov.au", cm.domain_of("ato.gov.au")
+    assert cm.domain_of("qzt.gov.au") == "qzt.gov.au", cm.domain_of("qzt.gov.au")
     assert cm.domain_of("taro@docomo.ne.jp") == "docomo.ne.jp", cm.domain_of("taro@docomo.ne.jp")
-    assert cm.domain_of("www.scb.co.th") == "scb.co.th", cm.domain_of("www.scb.co.th")
+    assert cm.domain_of("www.qcb.co.th") == "qcb.co.th", cm.domain_of("www.qcb.co.th")
 
 
 def test_F5b_gov_agencies_merge_into_one_company(db):
-    imp("company", [{"Company name": "Australian Taxation Office", "Company domain name": "ato.gov.au"},
-                    {"Company name": "Department of Health", "Company domain name": "health.gov.au"}])
+    imp("company", [{"Company name": "Taxation Office of Nowhere", "Company domain name": "qzt.gov.au"},
+                    {"Company name": "Department of Widgets", "Company domain name": "qzw.gov.au"}])
     assert run(db.crm_companies.count_documents({})) == 2, "both agencies keyed dom:gov.au -> one record"
 
 
 def test_F5c_regional_free_mail_links_to_mail_provider(db):
-    imp("company", [{"Company ID": "501", "Company name": "LY Corporation", "Company domain name": "yahoo.co.jp"},
-                    {"Company ID": "502", "Company name": "Sumitomo Mitsui Banking Corporation", "Company domain name": "smbc.co.jp"}])
-    imp("contact", [{"Contact ID": "c51", "Name": "Kenji Sato", "Email": "kenji.sato@yahoo.co.jp", "Company name": "Sumitomo Mitsui Banking Corporation"}])
+    imp("company", [{"Company ID": "501", "Company name": "Ly Mail Corporation", "Company domain name": "yahoo.co.jp"},
+                    {"Company ID": "502", "Company name": "Sumida Mizuho Lending Corporation", "Company domain name": "smlc.co.jp"}])
+    imp("contact", [{"Contact ID": "c51", "Name": "Kenta Satou", "Email": "kenta.satou@yahoo.co.jp", "Company name": "Sumida Mizuho Lending Corporation"}])
     k = one(db, "crm_contacts", {"external_id": "c51"})
     assert cm.is_free_mail("yahoo.co.jp")
-    assert k["company_id"] == one(db, "crm_companies", {"external_id": "502"})["id"], "SMBC contact with a yahoo.co.jp address linked to LY Corporation"
+    assert k["company_id"] == one(db, "crm_companies", {"external_id": "502"})["id"], "SMLC contact with a yahoo.co.jp address linked to Ly Mail Corporation"
 
 
 # --- F6 Digiprise associations ignored ---------------------------------------------------------------------------
 
 def test_F6a_contact_company_id_column_is_ignored(db):
-    imp("company", [{"Company ID": "601", "Company name": "Hitachi Vantara GmbH", "Company domain name": "hitachivantara.com"},
-                    {"Company ID": "602", "Company name": "Infosys Limited", "Company domain name": "infosys.com"}])
-    imp("contact", [{"Contact ID": "c61", "Name": "Raj Kumar", "Email": "raj.kumar@infosys.com", "Company name": "Hitachi Vantara GmbH",
+    imp("company", [{"Company ID": "601", "Company name": "Kitachi Ventara GmbH", "Company domain name": "kitachiventara.example"},
+                    {"Company ID": "602", "Company name": "Infosyz Limited", "Company domain name": "infosyz.example"}])
+    imp("contact", [{"Contact ID": "c61", "Name": "Raj Kumaran", "Email": "raj.kumaran@infosyz.example", "Company name": "Kitachi Ventara GmbH",
                      "Associated Company ID": "601"}])
     mapping = cm.build_mapping("contact", ["Contact ID", "Name", "Email", "Company name", "Associated Company ID"])
     r = one(db, "crm_contacts", {"external_id": "c61"})
@@ -205,17 +205,17 @@ def test_F6b_deal_contact_ids_column_is_ignored():
 # --- F7 deal -> contacts -----------------------------------------------------------------------------------------
 
 def _people(db):
-    imp("company", [{"Company ID": "701", "Company name": "Acme", "Company domain name": "acme.com"},
-                    {"Company ID": "702", "Company name": "Globex", "Company domain name": "globex.com"}])
-    imp("contact", [{"Contact ID": "c71", "Name": "Jane Buyer", "Email": "jane@acme.com", "Company name": "Acme"},
-                    {"Contact ID": "c72", "Name": "Raj Kumar", "Email": "raj@acme.com", "Company name": "Acme"},
-                    {"Contact ID": "c73", "Name": "John Smith", "Email": "john.smith@globex.com", "Company name": "Globex"},
-                    {"Contact ID": "c74", "Name": "Old Champion", "Email": "old@acme.com", "Company name": "Acme", "IS_DELETED": "true"}])
+    imp("company", [{"Company ID": "701", "Company name": "Acme", "Company domain name": "acme.example"},
+                    {"Company ID": "702", "Company name": "Globexa", "Company domain name": "globexa.example"}])
+    imp("contact", [{"Contact ID": "c71", "Name": "Jane Buyer", "Email": "jane@acme.example", "Company name": "Acme"},
+                    {"Contact ID": "c72", "Name": "Raj Kumaran", "Email": "raj@acme.example", "Company name": "Acme"},
+                    {"Contact ID": "c73", "Name": "Jon Smyth", "Email": "jon.smyth@globexa.example", "Company name": "Globexa"},
+                    {"Contact ID": "c74", "Name": "Old Champion", "Email": "old@acme.example", "Company name": "Acme", "IS_DELETED": "true"}])
 
 
 def test_F7a_comma_separated_contacts_not_linked(db):
     _people(db)
-    imp("deal", [deal("Acme two buyers", "Acme", **{"Associated Contact": "Jane Buyer, Raj Kumar"})])
+    imp("deal", [deal("Acme two buyers", "Acme", **{"Associated Contact": "Jane Buyer, Raj Kumaran"})])
     d = one(db, "crm_deals", {"name": "Acme two buyers"})
     assert len(d.get("contact_ids") or []) == 2, f"contact_names={d.get('contact_names')} contact_ids={d.get('contact_ids')}"
 
@@ -229,15 +229,15 @@ def test_F7b_case_difference_not_linked(db):
 
 def test_F7c_same_name_other_company_linked(db):
     _people(db)
-    imp("deal", [deal("Acme with John", "Acme", **{"Associated Contact": "John Smith"})])
+    imp("deal", [deal("Acme with John", "Acme", **{"Associated Contact": "Jon Smyth"})])
     d = one(db, "crm_deals", {"name": "Acme with John"})
     globex_john = one(db, "crm_contacts", {"external_id": "c73"})
-    assert globex_john["id"] not in (d.get("contact_ids") or []), "Acme deal linked to Globex's John Smith (only candidate wins regardless of company)"
+    assert globex_john["id"] not in (d.get("contact_ids") or []), "Acme deal linked to Globexa's Jon Smyth (only candidate wins regardless of company)"
 
 
 def test_F7d_deleted_contact_linked_and_shown(db):
     _people(db)
-    imp("deal", [deal("Acme old champ", "Acme", **{"Contact Email": "old@acme.com"})])
+    imp("deal", [deal("Acme old champ", "Acme", **{"Contact Email": "old@acme.example"})])
     d = one(db, "crm_deals", {"name": "Acme old champ"})
     old = one(db, "crm_contacts", {"external_id": "c74"})
     assert old["id"] not in (d.get("contact_ids") or []), "deleted contact linked to deal (get_deal does not filter deleted)"
@@ -245,7 +245,7 @@ def test_F7d_deleted_contact_linked_and_shown(db):
 
 def test_F7e_contact_ids_not_cleared_when_source_drops_contacts(db):
     _people(db)
-    imp("deal", [deal("Acme churn", "Acme", **{"Contact Email": "jane@acme.com"})])
+    imp("deal", [deal("Acme churn", "Acme", **{"Contact Email": "jane@acme.example"})])
     imp("deal", [deal("Acme churn", "Acme", **{"Contact Email": ""})])
     d = one(db, "crm_deals", {"name": "Acme churn"})
     assert not d.get("contact_ids"), "stale contact_ids kept: _link_deal_contacts only visits deals that still list contacts"
@@ -254,19 +254,19 @@ def test_F7e_contact_ids_not_cleared_when_source_drops_contacts(db):
 # --- F8 identity drift: duplicates on re-import -------------------------------------------------------------------
 
 def test_F8a_contact_reimport_with_id_column_duplicates(db):
-    imp("contact", [{"Name": "Jane Buyer", "Email": "jane@acme.com", "Company name": "Acme"}])
-    imp("contact", [{"Contact ID": "c81", "Name": "Jane Buyer", "Email": "jane@acme.com", "Company name": "Acme"}])
-    n = run(db.crm_contacts.count_documents({"email": "jane@acme.com"}))
-    assert n == 1, f"{n} records for jane@acme.com (email:... then dp:c81)"
-    jane = one(db, "crm_contacts", {"email": "jane@acme.com"})
+    imp("contact", [{"Name": "Jane Buyer", "Email": "jane@acme.example", "Company name": "Acme"}])
+    imp("contact", [{"Contact ID": "c81", "Name": "Jane Buyer", "Email": "jane@acme.example", "Company name": "Acme"}])
+    n = run(db.crm_contacts.count_documents({"email": "jane@acme.example"}))
+    assert n == 1, f"{n} records for jane@acme.example (email:... then dp:c81)"
+    jane = one(db, "crm_contacts", {"email": "jane@acme.example"})
     assert jane["external_id"] == "c81" and one(db, "crm_external_ids", {"obj": "contact", "external_id": "c81"})["markhub_id"] == jane["id"]
 
 
 def test_F8b_company_reimport_with_id_column_duplicates(db):
-    imp("company", [{"Company name": "Acme", "Company domain name": "acme.com"}])
-    imp("company", [{"Company ID": "801", "Company name": "Acme", "Company domain name": "acme.com"}])
-    n = run(db.crm_companies.count_documents({"domain": "acme.com"}))
-    assert n == 1, f"{n} company records for acme.com"
+    imp("company", [{"Company name": "Acme", "Company domain name": "acme.example"}])
+    imp("company", [{"Company ID": "801", "Company name": "Acme", "Company domain name": "acme.example"}])
+    n = run(db.crm_companies.count_documents({"domain": "acme.example"}))
+    assert n == 1, f"{n} company records for acme.example"
 
 
 def test_F8c_company_rename_duplicates_deal_and_splits_history(db):
@@ -288,7 +288,7 @@ def test_F8d_row_order_swaps_identical_key_deals(db):
 
 
 def test_F8e_markhub_created_deal_never_matches_digiprise_twin(db):
-    imp("company", [{"Company ID": "805", "Company name": "Acme", "Company domain name": "acme.com"}])
+    imp("company", [{"Company ID": "805", "Company name": "Acme", "Company domain name": "acme.example"}])
     n = cm.normalise_deal({"name": "Acme new", "company_name": "Acme", "stage_raw": "Qualified", "created_date": crm._today()})
     n.update({"id": "mh1", "match_key": "markhub:x", "source": "markhub", "in_source": True})
     run(database.db.crm_deals.insert_one(dict(n)))
@@ -301,7 +301,7 @@ def test_F8e_markhub_created_deal_never_matches_digiprise_twin(db):
 def test_F9_manual_link_fix_overwritten_by_relink(db):
     _ibm(db)
     real = one(db, "crm_companies", {"external_id": "301"})
-    d = one(db, "crm_deals", {"name": "IBM InfoArchive swap"})
+    d = one(db, "crm_deals", {"name": "IBX archive swap"})
     run(db.crm_deals.update_one({"id": d["id"]}, {"$set": {"company_id": real["id"]}}))  # what a 'fix link' tool would do
     run(crm.relink())
     assert one(db, "crm_deals", {"id": d["id"]})["company_id"] == real["id"], "relink silently reverts a manual company link"
@@ -310,17 +310,17 @@ def test_F9_manual_link_fix_overwritten_by_relink(db):
 # --- F10 in-file company duplicates overwrite instead of fill blanks ---------------------------------------------
 
 def test_F10_same_domain_second_row_overwrites(db):
-    imp("company", [{"Company name": "Acme Holdings Inc.", "Company domain name": "acme.com", "Company owner": "Pat Rep", "Industry": "Banking"},
-                    {"Company name": "Acme Holdings", "Company domain name": "acme.com", "Company owner": "Hans Rep", "Industry": "Insurance"}])
-    c = one(db, "crm_companies", {"domain": "acme.com"})
+    imp("company", [{"Company name": "Acme Holdings Inc.", "Company domain name": "acme.example", "Company owner": "Pat Rep", "Industry": "Banking"},
+                    {"Company name": "Acme Holdings", "Company domain name": "acme.example", "Company owner": "Hans Rep", "Industry": "Insurance"}])
+    c = one(db, "crm_companies", {"domain": "acme.example"})
     assert (c["owner"], c["industry"]) == ("Pat Rep", "Banking"), f"later row overwrote: {(c['owner'], c['industry'])} (code comment says 'later rows only fill blanks')"
     assert run(db.crm_companies.count_documents({})) == 1
 
 
 def test_F2_deal_link_only(db):
     imp("company", [
-        {"Company ID": "201", "Company name": "Apex Group Ltd", "Company domain name": "apexgroup.com", "associateddeals": "3"},
-        {"Company ID": "202", "Company name": "Apex Inc.", "Company domain name": "apex.com"},
+        {"Company ID": "201", "Company name": "Apex Group Ltd", "Company domain name": "apexgroup.example", "associateddeals": "3"},
+        {"Company ID": "202", "Company name": "Apex Inc.", "Company domain name": "apex.example"},
     ])
     imp("deal", [deal("Apex Inc retirement", "Apex Inc.")])
     d = one(db, "crm_deals", {"name": "Apex Inc retirement"})
@@ -329,11 +329,11 @@ def test_F2_deal_link_only(db):
 
 
 def test_CONTROL_happy_path(db):
-    imp("company", [{"Company ID": "1", "Company name": "Acme", "Company domain name": "acme.com"}])
-    imp("contact", [{"Contact ID": "c1", "Name": "Jane Buyer", "Email": "jane@acme.com", "Company name": "Acme"}])
-    imp("deal", [deal("Acme ok", "Acme", **{"Associated Company ID": "1", "Contact Email": "jane@acme.com"})])
+    imp("company", [{"Company ID": "1", "Company name": "Acme", "Company domain name": "acme.example"}])
+    imp("contact", [{"Contact ID": "c1", "Name": "Jane Buyer", "Email": "jane@acme.example", "Company name": "Acme"}])
+    imp("deal", [deal("Acme ok", "Acme", **{"Associated Company ID": "1", "Contact Email": "jane@acme.example"})])
     d = one(db, "crm_deals", {"name": "Acme ok"}); co = one(db, "crm_companies", {"external_id": "1"})
-    assert d["company_id"] == co["id"] and d["contact_ids"] == [one(db, "crm_contacts", {"email": "jane@acme.com"})["id"]]
+    assert d["company_id"] == co["id"] and d["contact_ids"] == [one(db, "crm_contacts", {"email": "jane@acme.example"})["id"]]
 
 
 # --- F11 Digiprise API-shaped field names (future live connection) ----------------------------------------------
@@ -394,9 +394,9 @@ def test_claim_by_api_rows_and_webhook_shapes(db):
 
 
 def test_deal_contact_ids_association_wins(db):
-    imp("company", [{"Company ID": "11", "Company name": "Acme", "Company domain name": "acme.com"}])
-    imp("contact", [{"Contact ID": "c11", "Name": "Jane Buyer", "Email": "jane@acme.com"},
-                    {"Contact ID": "c12", "Name": "Raj Kumar", "Email": "raj@acme.com"}])
+    imp("company", [{"Company ID": "11", "Company name": "Acme", "Company domain name": "acme.example"}])
+    imp("contact", [{"Contact ID": "c11", "Name": "Jane Buyer", "Email": "jane@acme.example"},
+                    {"Contact ID": "c12", "Name": "Raj Kumaran", "Email": "raj@acme.example"}])
     imp("deal", [deal("Acme by ids", "Acme", **{"Associated Company ID": "11", "Associated Contact IDs": "c12;c11"})])
     d = one(db, "crm_deals", {"name": "Acme by ids"})
     ids = {one(db, "crm_contacts", {"external_id": x})["id"] for x in ("c11", "c12")}
@@ -416,7 +416,7 @@ def test_names_never_key_to_empty_and_suffixes_only_at_the_end():
 
 def test_relink_twice_changes_nothing(db):
     _people(db)
-    imp("deal", [deal("Acme pair", "Acme", **{"Associated Contact": "Jane Buyer / raj kumar"})])
+    imp("deal", [deal("Acme pair", "Acme", **{"Associated Contact": "Jane Buyer / raj kumaran"})])
     before = sorted(r["id"] for r in find(db, "crm_links", {}))
     plan = run(crm_links.plan_links())
     assert plan.size() == 0, (plan.link_new, plan.link_set, plan.link_del, dict(plan.sets))
@@ -435,13 +435,13 @@ def test_ambiguous_name_goes_to_review_not_to_a_guess(db):
 
 
 def test_placeholder_merges_and_alias_is_remembered(db):
-    imp("deal", [deal("Alias deal", "Globex Intl")])
-    imp("company", [{"Company ID": "g1", "Company name": "Globex Corporation", "Company domain name": "globex.com"}])
-    imp("contact", [{"Contact ID": "gc1", "Name": "Gil Buyer", "Email": "gil@globex.com"}])
-    imp("deal", [deal("Alias deal", "Globex Intl", **{"Contact Email": "gil@globex.com"})])
+    imp("deal", [deal("Alias deal", "Globexa Intl")])
+    imp("company", [{"Company ID": "g1", "Company name": "Globexa Corporation", "Company domain name": "globexa.example"}])
+    imp("contact", [{"Contact ID": "gc1", "Name": "Gil Buyer", "Email": "gil@globexa.example"}])
+    imp("deal", [deal("Alias deal", "Globexa Intl", **{"Contact Email": "gil@globexa.example"})])
     d = one(db, "crm_deals", {"name": "Alias deal"})
     real = one(db, "crm_companies", {"external_id": "g1"})
-    assert d["company_id"] == real["id"] and "Globex Intl" in (real.get("aliases") or [])
+    assert d["company_id"] == real["id"] and "Globexa Intl" in (real.get("aliases") or [])
     assert not find(db, "crm_companies", {"placeholder": True})
-    imp("deal", [deal("Second alias deal", "Globex Intl", created="Apr 1, 2026")])  # the alias now links by name
+    imp("deal", [deal("Second alias deal", "Globexa Intl", created="Apr 1, 2026")])  # the alias now links by name
     assert one(db, "crm_deals", {"name": "Second alias deal"})["company_id"] == real["id"]
