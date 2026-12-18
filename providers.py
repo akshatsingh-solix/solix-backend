@@ -192,7 +192,8 @@ SPECS: List[Spec] = [
     Spec("rdap", "ip_company", "RDAP (regional internet registries)", (), "Keyless: who the address block is registered to"),
     Spec("ptr", "ip_company", "Reverse DNS", (), "Keyless: the address's host name"),
     # --- subdomains and DNS history ---
-    Spec("crtsh", "dns_history", "crt.sh certificate transparency", (), "Keyless", always=True),
+    # Keyless like the other public logs: follows RADAR_KEYLESS_SOURCES (on by default), so a test run never reaches crt.sh.
+    Spec("crtsh", "dns_history", "crt.sh certificate transparency", (), "Keyless"),
     Spec("certspotter", "dns_history", "Cert Spotter", (), "Keyless (CERTSPOTTER_API_KEY optional for more)", signup=_H + "sslmate.com/certspotter/api/"),
     Spec("hackertarget", "dns_history", "HackerTarget host search", (), "Keyless, 50 lookups a day", daily=45),
     Spec("otx", "dns_history", "AlienVault OTX passive DNS", (), "Keyless (OTX_API_KEY optional)", signup=_H + "otx.alienvault.com"),
@@ -214,12 +215,44 @@ _usage: Dict[str, dict] = {}                         # pool -> {"month", "units"
 USAGE_TTL = 60
 
 
-def reset() -> None:
-    """Forget cooldowns and cached usage (tests, or after keys change)."""
+_cool_loaded = False                                 # persisted cooldowns read back after a restart (load_cooldowns)
+_bg: set = set()                                     # pending cooldown writes
+
+
+def reset(*, reload: bool = False) -> None:
+    """Forget cooldowns and cached usage (tests, or after keys change). Saved cooldowns are not read back unless
+    `reload`: a reset means "start fresh"."""
+    global _cool_loaded
     _cool.clear()
     _strikes.clear()
     _last.clear()
     _usage.clear()
+    _cool_loaded = not reload
+
+
+async def load_cooldowns() -> None:
+    """Rests survive a restart: a provider that was out of credits or had its key rejected is not tried again (and
+    charged a failing call) on every deploy. Read once per process from `provider_cooldowns`; expired rows are removed."""
+    global _cool_loaded
+    if _cool_loaded:
+        return
+    _cool_loaded = True
+    now = time.time()
+    try:
+        await _db().provider_cooldowns.delete_many({"until": {"$lt": now}})
+        async for row in _db().provider_cooldowns.find({}, {"_id": 0}):
+            left = float(row.get("until") or 0) - now
+            if left > 0 and row.get("key"):
+                _cool[row["key"]] = (time.monotonic() + left, row.get("reason") or "resting", float(row["until"]))
+    except Exception:  # noqa: BLE001 - a cooldown read must never stop a lookup
+        logger.debug("cooldown read failed")
+
+
+async def _save_cooldown(key: str, until: float, reason: str) -> None:
+    try:
+        await _db().provider_cooldowns.update_one({"key": key}, {"$set": {"key": key, "until": until, "reason": reason[:80]}}, upsert=True)
+    except Exception:  # noqa: BLE001
+        logger.debug("cooldown write failed for %s", key)
 
 
 def _now() -> datetime:
@@ -429,6 +462,7 @@ def cooling(spec: Spec) -> Optional[str]:
 async def ready(spec: Spec, bulk: bool = False) -> Tuple[bool, str]:
     if not configured(spec):
         return False, "not set up"
+    await load_cooldowns()
     why = cooling(spec)
     if why:
         return False, why
@@ -461,9 +495,20 @@ def classify(exc: BaseException, spec: Spec) -> Tuple[float, str]:
     return 30, type(exc).__name__
 
 
+PERSIST_REST_SECONDS = 300  # only longer rests (credits, rejected keys, repeated rate limits) are saved
+
+
 def _rest(spec: Spec, seconds: float, reason: str) -> None:
     if seconds > 0:
-        _cool[_kid(spec)] = (time.monotonic() + seconds, reason, time.time() + seconds)
+        key, until = _kid(spec), time.time() + seconds
+        _cool[key] = (time.monotonic() + seconds, reason, until)
+        if seconds >= PERSIST_REST_SECONDS:
+            try:
+                t = asyncio.get_running_loop().create_task(_save_cooldown(key, until, reason))
+                _bg.add(t)
+                t.add_done_callback(_bg.discard)
+            except RuntimeError:  # no event loop (a script): kept in memory only
+                pass
 
 
 def _remember(spec: Spec, ok: bool, error: str = "") -> None:
@@ -585,6 +630,7 @@ def any_configured(capability: str, names: Optional[List[str]] = None, *, keyed_
 
 async def status() -> dict:
     cfg = await config()
+    await load_cooldowns()
     caps = []
     for cap, meta in CAPABILITIES.items():
         rows = []

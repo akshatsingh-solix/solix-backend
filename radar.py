@@ -75,6 +75,19 @@ async def _visible(user: dict) -> dict:
     return {}
 
 
+async def _own_only(user: dict) -> Optional[str]:
+    """The rep's own email when Radar is set to "reps see only their own accounts", else None."""
+    return (await _visible(user)).get("owner")
+
+
+async def _account_or_404(company_id: str, user: dict, projection: Optional[dict] = None) -> dict:
+    """One account the caller may see: another rep's account reads as not found when reps see only their own."""
+    c = await _db().companies.find_one({"id": company_id, **(await _visible(user))}, projection or {"_id": 0})
+    if not c:
+        raise HTTPException(status_code=404, detail="Account not found")
+    return c
+
+
 def _passes(c: dict, f: RadarFilters, fresh: str, *, with_tab: bool = True) -> bool:
     if f.q:
         q = f.q.strip().lower()
@@ -289,8 +302,12 @@ async def summary(f: RadarFilters = Depends(filters_dep), user: dict = Depends(g
 
 
 @router.get("/reps")
-async def reps(days: int = Query(30, ge=7, le=365)):
-    return {"days": days, "reps": await rs.rep_scorecard(days)}
+async def reps(days: int = Query(30, ge=7, le=365), user: dict = Depends(get_current_admin)):
+    rows = await rs.rep_scorecard(days)
+    own = await _own_only(user)
+    if own:  # a rep who sees only their own accounts sees only their own row
+        rows = [r for r in rows if (r.get("owner") or "").lower() == own]
+    return {"days": days, "reps": rows}
 
 
 @router.get("/accounts")
@@ -406,9 +423,7 @@ class ConfirmIn(BaseModel):
 async def confirm_account_fields(company_id: str, body: ConfirmIn, user: dict = Depends(get_current_admin)):
     """'These values are right': they become verified, and every source that reported them is scored."""
     import data_quality as dq
-    c = await _db().companies.find_one({"id": company_id}, {"_id": 0})
-    if not c:
-        raise HTTPException(status_code=404, detail="Account not found")
+    c = await _account_or_404(company_id, user)  # an audit check is still limited to accounts the caller may see
     bad = [f for f in body.fields if f not in dq.FIELDS]
     if bad:
         raise HTTPException(status_code=422, detail=f"Unknown field: {', '.join(bad)}")
@@ -461,9 +476,7 @@ class SignalIn(BaseModel):
 
 @router.post("/accounts/{company_id}/signals", status_code=201, dependencies=[can_work])
 async def add_signal(company_id: str, body: SignalIn, user: dict = Depends(get_current_admin)):
-    c = await _db().companies.find_one({"id": company_id}, {"_id": 0})
-    if not c:
-        raise HTTPException(status_code=404, detail="Account not found")
+    c = await _account_or_404(company_id, user)
     if body.evidence_url and not body.evidence_url.startswith(("http://", "https://")):
         raise HTTPException(status_code=422, detail="Evidence must be a web address")
     sig = body.model_dump()
@@ -501,17 +514,17 @@ async def seen(body: SeenIn, user: dict = Depends(get_current_admin)):
 @router.post("/accounts/{company_id}/research", dependencies=[can_work])
 async def request_research(company_id: str, user: dict = Depends(get_current_admin)):
     import radar_research
-    c = await _db().companies.find_one({"id": company_id}, {"_id": 0})
-    if not c:
-        raise HTTPException(status_code=404, detail="Account not found")
+    c = await _account_or_404(company_id, user)
     job = await radar_research.queue(c, by=user["email"])
     _spawn(radar_research.run_queue(limit=1, only=job["id"]))
     return job
 
 
 @router.get("/research")
-async def research_queue(status: Optional[str] = "draft", limit: int = Query(50, le=200)):
+async def research_queue(status: Optional[str] = "draft", limit: int = Query(50, le=200), user: dict = Depends(get_current_admin)):
     q = {"status": status} if status and status != "all" else {}
+    if await _own_only(user):
+        q["company_id"] = {"$in": [c["id"] for c in await _base(user)]}
     items = await _db().radar_research.find(q, {"_id": 0}).sort("created_at", -1).to_list(limit)
     names = {c["id"]: c["name"] async for c in _db().companies.find({"id": {"$in": [i["company_id"] for i in items]}}, {"_id": 0, "id": 1, "name": 1})}
     for i in items:
@@ -557,7 +570,7 @@ async def _contacts_from_research(r: dict, user: dict) -> int:
 async def review_research(research_id: str, body: ResearchPatch, user: dict = Depends(get_current_admin)):
     import radar_research
     r = await _db().radar_research.find_one({"id": research_id}, {"_id": 0})
-    if not r:
+    if not r or (await _own_only(user) and not await _db().companies.find_one({"id": r["company_id"], **(await _visible(user))}, {"_id": 1})):
         raise HTTPException(status_code=404, detail="Research not found")
     edits = {k: v for k, v in body.model_dump(exclude={"action", "reason"}, exclude_none=True).items()}
     if edits:
@@ -593,9 +606,7 @@ class PromoteIn(BaseModel):
 @router.post("/accounts/{company_id}/promote", dependencies=[can_work])
 async def promote(company_id: str, body: PromoteIn, user: dict = Depends(get_current_admin)):
     import outbound
-    c = await _db().companies.find_one({"id": company_id}, {"_id": 0})
-    if not c:
-        raise HTTPException(status_code=404, detail="Account not found")
+    c = await _account_or_404(company_id, user)
     lead = await outbound.promote_to_lead(c, {"email": body.email, "name": body.name, "job_title": body.job_title}, reason=body.note or f"Promoted from the Radar by {user['email']}", by=user["email"])
     return {"lead_id": lead["id"], "stage": lead.get("stage")}
 
@@ -849,14 +860,22 @@ async def import_radar(file: UploadFile = File(...), user: dict = Depends(get_cu
     return r["counts"]
 
 
+async def _export_owner(owner: Optional[str], user: dict) -> Optional[str]:
+    """Whose accounts an export may hold: a rep limited to their own accounts always gets only theirs."""
+    own = await _own_only(user)
+    if own and owner and owner.lower() != own:
+        raise HTTPException(status_code=403, detail="You can export only your own accounts")
+    return own or owner
+
+
 @router.get("/legacy.json", dependencies=[can_work])
-async def legacy(owner: Optional[str] = None):
-    return await rs.legacy_export(owner)
+async def legacy(owner: Optional[str] = None, user: dict = Depends(get_current_admin)):
+    return await rs.legacy_export(await _export_owner(owner, user))
 
 
 @router.get("/export.xlsx", dependencies=[can_work])
-async def export_xlsx(owner: Optional[str] = None):
-    data = await rs.legacy_export(owner)
+async def export_xlsx(owner: Optional[str] = None, user: dict = Depends(get_current_admin)):
+    data = await rs.legacy_export(await _export_owner(owner, user))
     runs = await _db().ops_runs.find({"job": {"$regex": "^radar"}}, {"_id": 0}).sort("started_at", -1).limit(200).to_list(200)
     # CPU-bound: built off the event loop so an export never stalls other requests.
     buf = await asyncio.to_thread(_radar_workbook, data, runs)
@@ -913,7 +932,7 @@ async def run_now(body: RunIn, user: dict = Depends(get_current_admin)):
     # Alive = heartbeat in the last few minutes (a live run beats every minute). A run cut off by a restart stays
     # "running" in the database; it used to block "Run now" for two hours, now it is resumed by this run.
     alive_since = (datetime.now(timezone.utc) - ops.RADAR_STALE).isoformat()
-    if await _db().ops_runs.find_one({"job": "radar_daily", "status": "running", "heartbeat_at": {"$gte": alive_since}}, {"_id": 1}):
+    if await ops.radar_lease_holder() or await _db().ops_runs.find_one({"job": "radar_daily", "status": "running", "heartbeat_at": {"$gte": alive_since}}, {"_id": 1}):
         raise HTTPException(status_code=409, detail="A Radar run is already in progress")
     _spawn(radar_run.daily(tuple(body.steps), by=user["email"]))
     return {"started": True, "steps": body.steps}
@@ -925,7 +944,8 @@ async def recompute_all():
 
 
 @router.get("/digest/preview", response_class=HTMLResponse, dependencies=[can_work])
-async def digest_preview(owner: str):
+async def digest_preview(owner: str, user: dict = Depends(get_current_admin)):
     import radar_run
+    owner = await _export_owner(owner, user)
     html, n = await radar_run.digest_html(owner)
     return HTMLResponse(html or "<p>Nothing new for this owner since the last digest.</p>")

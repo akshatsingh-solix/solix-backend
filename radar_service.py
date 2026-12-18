@@ -57,6 +57,7 @@ DEFAULT_RADAR = {
     "enrich_per_run": 40,     # accounts sized and located (firmographics) per run
     "subdomain_batch": 40,    # domains checked for competitor-named hosts per run
     "visitor_days": 30,       # website-visit window for the visit signal
+    "reps_see_own_only": False,  # sales reps see (and export) only accounts they own
     "countries": ["United States", "Canada", "United Kingdom"],
     "tender_countries": [],   # ISO3 codes for TED, empty = all EU
     "weights": {},            # learned multipliers per signal type (outbound.learn)
@@ -597,6 +598,11 @@ def _compute(company: dict, signals: list, research: Optional[dict], pending: bo
         reason = company["manual_exclusion"]
     update["excluded_reason"] = reason
     status = company.get("status") or "new"
+    derived = company.get("status_from_crm")
+    if derived and derived == status:
+        # The status came from Digiprise last time, not from a person: work it out again, so a loss that has aged
+        # out (or a deal that reopened) no longer holds the account back.
+        status = "new"
     if status in rm.SYSTEM_STATUSES:
         if reason:
             status = "excluded"
@@ -613,12 +619,15 @@ def _compute(company: dict, signals: list, research: Optional[dict], pending: bo
             status = target
     # Digiprise outcomes do the same, so the weekly learning (outbound.learn) counts real pipeline and wins.
     dp_target = "won" if dp.get("won_deal_count") else "opportunity" if dp.get("open_deal_count") else None
+    from_crm = None
     if dp_target and rank[dp_target] > rank.get(status, -1):
-        status = dp_target
+        status = from_crm = dp_target
     elif (not dp_target and dp.get("last_closed_group") == "lost" and status in rm.SYSTEM_STATUSES and status != "excluded"
           and (dp.get("last_closed_on") or "") >= (datetime.now(timezone.utc) - timedelta(days=730)).date().isoformat()):
-        status = "lost"  # a loss in the last two years; older ones don't hold an account back
+        status = from_crm = "lost"  # a loss in the last two years; older ones don't hold an account back
     update["status"] = status
+    if from_crm or company.get("status_from_crm"):
+        update["status_from_crm"] = from_crm
     # Data quality (data_quality.py): how likely each core fact is right, from its sources and their measured accuracy.
     import data_quality as dq
     q = dq.account_quality({**company, **update}, settings.get("_acc"), float(settings.get("accuracy_target") or dq.TARGET))
@@ -835,7 +844,7 @@ async def patch_company(company: dict, body: dict, user: dict) -> dict:
     if body.get("status") and body["status"] != company.get("status"):
         if body["status"] not in rm.STATUSES:
             raise ValueError("Unknown status")
-        sets["status"] = body["status"]
+        sets.update({"status": body["status"], "status_from_crm": None})  # a person's status is theirs, never re-derived
         notes.append(("status", f"Status → {rm.STATUS_LABELS[body['status']]}" + (f" ({body['reason']})" if body.get("reason") else "")))
     if body.get("notes") is not None and body["notes"] != company.get("notes"):
         sets["notes"] = body["notes"][:5000]

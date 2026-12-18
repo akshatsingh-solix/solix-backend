@@ -19,6 +19,7 @@ import asyncio
 import logging
 import os
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 from html import escape
 from typing import Iterable, List, Optional
@@ -500,7 +501,12 @@ async def _resume_point(run: dict) -> dict:
     started = datetime.fromisoformat(run["started_at"])
     slot = ops.radar_slot(started)
     since = (slot or started - timedelta(hours=24)).isoformat()
-    stale = {"job": "radar_daily", "status": "running", "id": {"$ne": run["id"]}}
+    # Only a run that has stopped beating is taken over (a live one is left alone), and only one of the same kind:
+    # a "Run now" never inherits or closes the scheduled run, so the scheduled one (with its digest) still happens.
+    quiet = (started - ops.RADAR_STALE).isoformat()
+    kind = ops.SCHEDULED_RUN if _scheduled(run.get("by")) else {"by": {"$exists": True, "$nin": list(ops.SCHEDULED_BY)}}
+    stale = {"job": "radar_daily", "status": "running", "id": {"$ne": run["id"]},
+             "$and": [kind, {"$or": [{"heartbeat_at": {"$lt": quiet}}, {"heartbeat_at": {"$exists": False}, "started_at": {"$lt": quiet}}]}]}
     old = await _db().ops_runs.update_many({**stale, "started_at": {"$lt": since}}, {"$set": {"status": "interrupted", "finished_at": now_iso(), "resumed_by": None}})
     if old.modified_count:
         run["counts"]["closed_earlier_runs"] = old.modified_count
@@ -514,6 +520,14 @@ async def _resume_point(run: dict) -> dict:
 PULSE_SECONDS = 60
 
 
+def _scheduled(by: Optional[str]) -> bool:
+    return not by or by in ops.SCHEDULED_BY
+
+
+class RadarBusy(RuntimeError):
+    """Another Radar run holds the lease."""
+
+
 async def _pulse(run: dict) -> None:
     """A heartbeat every minute for as long as the run is alive, whatever step it is in. Without it a long step (the
     job market, a DNS sweep, a deep dive) went 15 minutes without a beat and read as cut off."""
@@ -521,6 +535,7 @@ async def _pulse(run: dict) -> None:
         await asyncio.sleep(PULSE_SECONDS)
         try:
             await ops.heartbeat(run)
+            await ops.take_radar_lease(run["lease_id"])  # renew
         except Exception:  # noqa: BLE001 - a missed beat is retried next minute
             logger.info("radar heartbeat failed", exc_info=True)
 
@@ -547,7 +562,18 @@ async def daily(steps: Iterable[str] = ("collect", "enrich", "score", "research"
     (a deploy, or the free tier's tiny CPU), the next attempt continues from the last checkpoint, so the run always
     completes and nothing is done twice (the digest, for instance, is never emailed twice)."""
     steps = tuple(steps)
+    lease_id = str(uuid.uuid4())
+    if not await ops.take_radar_lease(lease_id):
+        raise RadarBusy("A Radar run is already in progress")
+    try:
+        return await _daily(steps, by, lease_id)
+    finally:
+        await ops.release_radar_lease(lease_id)
+
+
+async def _daily(steps: tuple, by: str, lease_id: str) -> dict:
     async with ops.run("radar_daily", by=by) as run:
+        run["lease_id"] = lease_id
         run["counts"]["steps"] = ",".join(steps)
         prior = await _resume_point(run)
         done_steps = set(prior.get("steps_done") or [])

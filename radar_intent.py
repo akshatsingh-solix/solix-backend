@@ -84,6 +84,20 @@ def _date(value) -> str:
     return datetime.now(timezone.utc).date().isoformat()
 
 
+def _size(value) -> Optional[float]:
+    """Employee count from an intent export: "5,000", "1,001-5,000", "1001 to 5000", "10K+", "10,001+". A range takes
+    its lower bound (what is known for sure); thousands separators never glue two numbers into one."""
+    if value in (None, ""):
+        return None
+    s = str(value).strip().lower().replace("\u2013", "-").replace("\u2014", "-")
+    nums = re.findall(r"(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)\s*(k|m)?", s)
+    if not nums:
+        return None
+    raw, unit = nums[0]
+    n = float(raw.replace(",", ""))
+    return n * (1000 if unit == "k" else 1_000_000 if unit == "m" else 1)
+
+
 def _number(value) -> Optional[float]:
     try:
         return float(re.sub(r"[^\d.]", "", str(value))) if value not in (None, "") and re.search(r"\d", str(value)) else None
@@ -104,7 +118,7 @@ def signals_for(row: dict, source: str) -> List[dict]:
     activity = (row.get("activity") or "").strip()
     text = f"{topic} {activity}"
     base = {"company": company or domain.split(".")[0].title(), "domain": domain, "type": "intent", "source": re.sub(r"[^a-z0-9]+", "_", src.lower()).strip("_") or "intent",
-            "posted_at": when, "country": row.get("country") or None, "value": score, "employees": _number(row.get("employees")),
+            "posted_at": when, "country": row.get("country") or None, "value": score, "employees": _size(row.get("employees")),
             "meta": {"provider": src, "topic": topic[:200], "score": score, **({"activity": activity[:200]} if activity else {})}}
     detail = f"{src}: researching “{topic[:160]}”" + (f" ({activity[:120]})" if activity and activity.lower() != topic.lower() else "") + (f", score {score:g}" if score is not None else "")
     key = domain or rm.company_key(company)

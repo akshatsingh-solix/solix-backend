@@ -812,8 +812,9 @@ def rollup(signals: List[dict], *, half_life_days: float = 30, weights: Optional
         parts["website"] = parts.get("website", 0) + web
         for slug, v in (website.get("product_scores") or {}).items():
             slugs[slug] = slugs.get(slug, 0) + v * 0.5
-    if research and research.get("status") in ("approved", "draft") and research.get("score") is not None:
-        # An approved 6+ deep dive alone lifts an account over the outreach floor of 30.
+    if research and research.get("status") == "approved" and research.get("score") is not None:
+        # An approved 6+ deep dive alone lifts an account over the outreach floor of 30. A draft no person has
+        # reviewed adds nothing: an unchecked model's opinion must not push an account into outreach.
         dive = max(0, float(research["score"]) - 3) * 6
         score += dive
         parts["deep_dive"] = dive
