@@ -335,7 +335,7 @@ def test_enroll_approve_send_reply_flow(client, monkeypatch):
     sends = client.get("/api/admin/outbound/sends").json()
     assert sends["total"] == 1 and sends["items"][0]["status"] == "simulated"
     acme = _company(client, "Acme Mutual")
-    assert acme["status"] == "contacted"
+    assert acme["status"] != "contacted"  # a dry-run send reached nobody, so the account isn't marked contacted (BE6)
     # A positive reply stops the sequence and lands an MQL lead on the account.
     rep = client.post("/api/admin/outbound/replies", json={"contact_id": contact["id"], "text": "Sounds interesting, tell me more next week."}).json()
     assert rep["label"] == "interested"
@@ -426,8 +426,13 @@ def test_bounce_rate_pauses_sending_and_watchdog_reports(client):
     assert run(_mock_db.ops_outbox.count_documents({"target": "slack"})) >= 1
 
 
-def test_overlapping_runs_send_each_step_and_message_once(client):
+async def _gate_ok(*a, **k):  # a bare fixture enrollment (no account or LIA): the send-time gate is tested in test_outbound_radar_fixes.py
+    return {"ok": True, "reasons": [], "warnings": [], "region": "us", "policy": None}
+
+
+def test_overlapping_runs_send_each_step_and_message_once(client, monkeypatch):
     import ops
+    monkeypatch.setattr(compliance, "gate", _gate_ok)
     run(_mock_db.contacts.insert_one({"id": "race-c", "email": "race@initech.example", "name": "Race Test"}))
     enr = {"id": "race-e", "contact_id": "race-c", "company_id": None, "sequence_id": "x", "variant": "A", "step_index": 0, "status": "active", "provider": "dry_run", "approved_by": "reviewer@example.com",
            "steps": [{"subject": "s1", "body": "b1", "day": 0}, {"subject": "s2", "body": "b2", "day": 3}], "history": []}
@@ -486,6 +491,7 @@ def test_live_email_needs_the_server_switch(client, monkeypatch):
         return "msg-1"
 
     monkeypatch.setattr(emailer, "send_email", fake_send)
+    monkeypatch.setattr(compliance, "gate", _gate_ok)
     monkeypatch.setattr(outbound, "verify_email", _valid)  # never verified: the first live send re-checks the mailbox
     run(_mock_db.contacts.insert_one({"id": "live-c", "email": "live@initech.example", "name": "Live Test"}))
     steps = [{"subject": "s1", "body": "b1", "day": 0}, {"subject": "s2", "body": "b2", "day": 3}]

@@ -23,6 +23,15 @@ def client(isolated_app):
     return isolated_app[0]
 
 
+@pytest.fixture(autouse=True)
+def _gate_passes(monkeypatch):
+    """These enrollments are bare fixtures (no account, LIA or region): the full send-time gate (BE6) would hold them.
+    What it holds is tested in test_outbound_radar_fixes.py; here the sending mechanics are."""
+    async def ok(*a, **k):
+        return {"ok": True, "reasons": [], "warnings": [], "region": "us", "policy": None}
+    monkeypatch.setattr(compliance, "gate", ok)
+
+
 def db():
     return database.db
 

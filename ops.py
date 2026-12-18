@@ -185,6 +185,18 @@ async def _deliver(client: httpx.AsyncClient, item: dict, cfg: dict) -> str:
             return "skipped"
         await linkedin.blacklist(payload["linkedin_url"])
         return "sent"
+    if target == "instantly_remove":  # a pause or stop in MarkHub: out of the Instantly campaign
+        if not os.environ.get("INSTANTLY_API_KEY"):
+            return "skipped"
+        from outbound import instantly_remove_lead
+        await instantly_remove_lead(payload["email"], payload.get("campaign"))
+        return "sent"
+    if target == "dripify_remove":
+        import linkedin
+        if not linkedin.ready():
+            return "skipped"
+        await linkedin.remove(payload["linkedin_url"], payload.get("campaign"))
+        return "sent"
     if target == "instantly_delete":
         from outbound import instantly_delete_lead
         await instantly_delete_lead(payload["email"])
@@ -432,6 +444,10 @@ async def breathe(every_ms: float = 50) -> None:
         _last_yield = _t.monotonic()
 
 
+# Who starts the scheduled daily run: the ops loop ("schedule"), the CLI ("scheduler"), older records ("system" or none).
+SCHEDULED_BY = ("schedule", "scheduler", "system")
+SCHEDULED_RUN = {"$or": [{"by": {"$in": list(SCHEDULED_BY)}}, {"by": {"$exists": False}}]}
+RADAR_LEASE_KEY = "radar_run_lease"
 RADAR_ALERT_AFTER = 3  # interruptions in one day before the watchdog says so (the run still resumes and completes)
 RADAR_STALE = timedelta(minutes=15)  # no heartbeat for this long: the run was cut off and is resumed
 _radar_task: Optional[asyncio.Task] = None
@@ -457,7 +473,8 @@ async def radar_due(now: Optional[datetime] = None) -> bool:
     slot = radar_slot(now)
     if slot is None:
         return False
-    last = await _db().ops_runs.find_one({"job": "radar_daily", "started_at": {"$gte": slot.isoformat()}}, {"_id": 0, "status": 1, "started_at": 1, "heartbeat_at": 1},
+    # Only the scheduled run counts: a "Run now" (by a person, without the digest) never takes the day's slot.
+    last = await _db().ops_runs.find_one({"job": "radar_daily", "started_at": {"$gte": slot.isoformat()}, **SCHEDULED_RUN}, {"_id": 0, "status": 1, "started_at": 1, "heartbeat_at": 1},
                                          sort=[("started_at", -1)])
     if not last:
         return True
@@ -468,7 +485,7 @@ async def radar_due(now: Optional[datetime] = None) -> bool:
     beat = last.get("heartbeat_at") or last["started_at"]
     if beat >= (now - RADAR_STALE).isoformat():
         return False
-    cut = await _db().ops_runs.count_documents({"job": "radar_daily", "status": {"$in": ["running", "interrupted"]}, "started_at": {"$gte": slot.isoformat()}})
+    cut = await _db().ops_runs.count_documents({"job": "radar_daily", "status": {"$in": ["running", "interrupted"]}, "started_at": {"$gte": slot.isoformat()}, **SCHEDULED_RUN})
     if cut >= RADAR_ALERT_AFTER:
         await alert("radar_interrupted", f"The daily Radar run has been interrupted {cut} times today (the instance restarted mid-run). It keeps "
                                          "resuming from where it stopped and will complete; if this repeats daily, move the run to GitHub Actions (docs/GO-LIVE.md).",
@@ -476,10 +493,40 @@ async def radar_due(now: Optional[datetime] = None) -> bool:
     return True
 
 
+async def take_radar_lease(run_id: str) -> bool:
+    """One Radar run at a time across processes and triggers (the schedule, "Run now", the CLI): a lease in settings,
+    renewed by the run's heartbeat and released when it ends. A lease nobody renewed for RADAR_STALE is free again."""
+    now = datetime.now(timezone.utc)
+    until = (now + RADAR_STALE).isoformat()
+    res = await _db().settings.update_one({"key": RADAR_LEASE_KEY, "$or": [{"holder": None}, {"holder": run_id}, {"until": {"$lt": now.isoformat()}}]},
+                                          {"$set": {"holder": run_id, "until": until}})
+    if res.matched_count:
+        return True
+    if not await _db().settings.find_one({"key": RADAR_LEASE_KEY}, {"_id": 1}):
+        await _db().settings.update_one({"key": RADAR_LEASE_KEY}, {"$setOnInsert": {"key": RADAR_LEASE_KEY}, "$set": {"holder": run_id, "until": until}}, upsert=True)
+        doc = await _db().settings.find_one({"key": RADAR_LEASE_KEY}, {"_id": 0, "holder": 1})
+        return (doc or {}).get("holder") == run_id
+    return False
+
+
+async def release_radar_lease(run_id: str) -> None:
+    await _db().settings.update_one({"key": RADAR_LEASE_KEY, "holder": run_id}, {"$set": {"holder": None, "until": None}})
+
+
+async def radar_lease_holder() -> Optional[str]:
+    """The id of the Radar run holding a live lease, or None."""
+    doc = await _db().settings.find_one({"key": RADAR_LEASE_KEY}, {"_id": 0}) or {}
+    if doc.get("holder") and (doc.get("until") or "") >= now_iso():
+        return doc["holder"]
+    return None
+
+
 async def radar_schedule() -> bool:
     """Start the daily Radar run in the background when it's due. True when one was started."""
     global _radar_task
     if (_radar_task and not _radar_task.done()) or not await radar_due():
+        return False
+    if await radar_lease_holder():  # a "Run now" is live: the scheduled run starts once it has finished
         return False
     import radar_run
 
@@ -539,6 +586,13 @@ async def background_loop() -> None:
                 await storage.housekeep()
             except Exception:  # noqa: BLE001
                 logger.exception("storage clean-up failed")
+        if n % 10 == 7:
+            try:  # replies and delivery reports from the SMTP reply mailbox, when IMAP is set up (inbound_email.py)
+                import inbound_email
+                if inbound_email.imap_ready():
+                    await inbound_email.poll_imap()
+            except Exception:  # noqa: BLE001
+                logger.exception("reply mailbox read failed")
         if n % 5 == 2:
             try:  # Digiprise pull, when the connection is on and its interval has passed (crm_sync.py)
                 import crm_sync

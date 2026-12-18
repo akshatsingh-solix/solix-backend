@@ -79,6 +79,15 @@ async def push(contact: dict, enrollment: dict, campaign_id: str) -> str:
     return (leads[0].get("id") if leads else None) or res.get("id") or "dripify"
 
 
+async def remove(linkedin_url: str, campaign_id: Optional[str]) -> None:
+    """Take a person out of a running campaign (a pause or stop in MarkHub). The path follows Dripify's Open API
+    (DRIPIFY_REMOVE_PATH overrides it): confirm it on the live account before the channel goes on."""
+    if not campaign_id:
+        return
+    path = os.environ.get("DRIPIFY_REMOVE_PATH", "/campaigns/{campaign}/leads/remove").replace("{campaign}", campaign_id)
+    await request("POST", path, json={"linkedinProfileUrls": [linkedin_url]})
+
+
 async def blacklist(linkedin_url: str) -> None:
     await request("POST", "/blacklist", json={"items": [linkedin_url]})
 

@@ -435,9 +435,52 @@ async def enroll(contact: dict, sequence: dict, by: str, *, force_variant: Optio
     return doc
 
 
+HALTED = ("paused", "stopped", "replied")
+
+
 async def _set_status(enr: dict, status: str, by: str, detail: str = "", extra: Optional[dict] = None) -> None:
-    await _db().enrollments.update_one({"id": enr["id"]}, {"$set": {"status": status, "updated_at": now_iso(), **(extra or {})},
+    extra = dict(extra or {})
+    if status in HALTED:
+        extra.update(await _halt_provider(enr["id"], detail))
+    await _db().enrollments.update_one({"id": enr["id"]}, {"$set": {"status": status, "updated_at": now_iso(), **extra},
                                                            "$push": {"history": {"$each": [{"at": now_iso(), "by": by, "action": status, "detail": detail}], "$slice": -50}}})
+
+
+async def _halt_provider(enr_id: str, why: str) -> dict:
+    """A pause or stop in MarkHub reaches the provider that runs the steps itself. Instantly and Dripify were handed
+    every step, so without this they kept sending after an objection, an out-of-office, a manual pause or stop, or an
+    inbound hand-over. The person is taken out of that campaign (queued, retried by the outbox); a later resume hands
+    over only the steps not yet sent. Returns the fields to set on the enrollment."""
+    e = await _db().enrollments.find_one({"id": enr_id}, {"_id": 0, "id": 1, "provider": 1, "channel": 1, "handed_off_at": 1, "provider_removed_at": 1,
+                                                          "email": 1, "contact_id": 1, "campaign": 1, "instantly_campaign": 1, "sequence_id": 1})
+    if not e or not e.get("handed_off_at") or e.get("provider_removed_at"):
+        return {}
+    provider = "dripify" if (e.get("channel") or "email") == "linkedin" else e.get("provider")
+    if provider == "instantly" and e.get("email"):
+        await ops.enqueue("instantly_remove", "enrollment_halted", {"email": e["email"], "campaign": e.get("instantly_campaign"), "enrollment_id": e["id"]},
+                          key=f"inst-remove:{e['id']}:{e['handed_off_at']}")
+    elif provider == "dripify":
+        c = await _db().contacts.find_one({"id": e.get("contact_id")}, {"_id": 0, "linkedin_url": 1}) or {}
+        if not c.get("linkedin_url"):
+            return {}
+        await ops.enqueue("dripify_remove", "enrollment_halted", {"linkedin_url": c["linkedin_url"], "campaign": e.get("campaign"), "enrollment_id": e["id"]},
+                          key=f"drip-remove:{e['id']}:{e['handed_off_at']}")
+    else:
+        return {}
+    return {"provider_removed_at": now_iso(), "provider_removed_reason": (why or "")[:200]}
+
+
+async def _resume_fields(e: dict) -> dict:
+    """Fields that let a resumed enrollment continue: one taken out of Instantly or Dripify is handed over again, from
+    the first step the provider has not reported sending."""
+    if not e.get("provider_removed_at"):
+        return {}
+    done = 0
+    if (e.get("channel") or "email") != "linkedin":
+        async for x in _db().sends.find({"enrollment_id": e["id"], "status": {"$in": ["delivered", "sent"]}}, {"_id": 0, "step": 1}):
+            done = max(done, int(x.get("step") or 0))
+    nxt = min(done, len(e.get("steps") or [])) if e.get("steps") is not None else done
+    return {"handed_off_at": None, "step_index": nxt, "first_sent_at": e.get("first_sent_at")}
 
 
 async def stop_contact(contact_id: str, status: str, reason: str, by: str = "system", keep: Optional[str] = None) -> int:
@@ -473,6 +516,19 @@ async def instantly_delete_lead(email: str) -> None:
             await instantly_request("DELETE", f"/leads/{lead['id']}")
 
 
+async def instantly_remove_lead(email: str, campaign: Optional[str] = None) -> int:
+    """Take a person out of an Instantly campaign so it sends nothing more (the lead is deleted from that campaign only;
+    the address is not blocklisted, so a later resume can hand them over again)."""
+    body = {"search": email, "limit": 10, **({"campaign": campaign} if campaign else {})}
+    found = await instantly_request("POST", "/leads/list", json=body)
+    n = 0
+    for lead in found.get("items") or []:
+        if (lead.get("email") or "").lower() == email.lower() and (not campaign or lead.get("campaign") in (None, campaign)):
+            await instantly_request("DELETE", f"/leads/{lead['id']}")
+            n += 1
+    return n
+
+
 async def _send_instantly(enr: dict, contact: dict, sequence: dict, settings: dict) -> str:
     """Bulk-add endpoint with a deterministic idempotency key: a retry after a timeout can't create the lead twice."""
     import deliverability as dl
@@ -481,8 +537,15 @@ async def _send_instantly(enr: dict, contact: dict, sequence: dict, settings: di
         raise RuntimeError("No Instantly campaign is set for this sequence")
     custom = {"opener": enr["opener"], "rep_name": (enr["steps"][0]["body"].rsplit("\n", 1)[-1] if enr["steps"] else ""), "solix_enrollment": enr["id"],
               "solix_contact": contact["id"], "job_title": contact.get("title") or "", "unsubscribe_url": compliance.unsubscribe_url(contact["email"])}
-    for i, s in enumerate(enr["steps"], 1):
-        custom[f"subject_{i}"], custom[f"body_{i}"] = s["subject"], s["body"]
+    # Instantly sends the words we give it, so every email carries what an SMTP send carries: the sender, the postal
+    # address and the opt-out, and on the very first touch the Art. 14 notice. Bodies go as HTML with the footer in
+    # them; `footer` and `footer_first` are there too for campaign templates that place it themselves.
+    first_touch = enr.get("step_index", 0) == 0 and not contact.get("notice_sent_at")
+    custom["footer"] = footer_html(contact["email"], settings, contact=contact, first=False)
+    custom["footer_first"] = footer_html(contact["email"], settings, contact=contact, first=first_touch)
+    for i, s in enumerate(enr["steps"][enr.get("step_index", 0):], 1):  # after a pause, only the steps not yet sent
+        foot = custom["footer_first"] if i == 1 else custom["footer"]
+        custom[f"subject_{i}"], custom[f"body_{i}"] = s["subject"], body_html(s["body"]) + foot
     lead = {"email": contact["email"], "first_name": contact.get("first_name"), "last_name": contact.get("last_name"), "company_name": enr.get("company_name"),
             "personalization": enr["opener"], "custom_variables": custom}
     res = await instantly_request("POST", "/leads/add", json={"campaign_id": campaign, "leads": [{k: v for k, v in lead.items() if v is not None}],
@@ -529,10 +592,26 @@ async def send_step(enr: dict, settings: dict) -> str:
     if reason:
         await _set_status(enr, "stopped", "system", f"Blocked at send time: {reason}")
         return "stopped"
-    if (enr.get("channel") or "email") == "linkedin":
+    sequence = await _db().sequences.find_one({"id": enr["sequence_id"]}, {"_id": 0}) or {}
+    channel = enr.get("channel") or "email"
+    provider = resolve_provider(enr, sequence, settings)
+    if provider != enr.get("provider"):
+        # Chosen when the step goes, not frozen at enrollment: people enrolled while sending was a dry run go out for
+        # real once the provider is switched on (their simulated steps never reached them, so they start again).
+        restart = {"step_index": 0, "first_sent_at": None} if enr.get("provider") == "dry_run" and enr.get("step_index") else {}
+        await _set_status(enr, enr["status"], "system", f"Provider is now {provider}" + (": the dry-run steps never reached them, so the sequence starts again" if restart else ""),
+                          {"provider": provider, **restart})
+        enr = {**enr, "provider": provider, **restart}
+    # The full gate again, as at approval: a revoked LIA, a country policy change, the score floor, the Europe cap or a
+    # person who became SQL since then all hold the send. Held, not stopped: a person decides once it is fixed.
+    g = await compliance.gate(contact, company, settings, enrollment_id=enr["id"], channel=channel)
+    if not g["ok"]:
+        await _set_status(enr, "paused", "system", f"Held at send time: {'; '.join(g['reasons'])[:280]}",
+                          {"resume_at": None, "paused_from": enr["status"], "claim_until": None, "gate": g})
+        return "held"
+    if channel == "linkedin":
         return await _send_linkedin(enr, contact, company, settings)
     step = enr["steps"][enr["step_index"]]
-    provider = enr.get("provider") or settings.get("provider") or "dry_run"
     if provider != "dry_run" and not compliance.live_sending_allowed():
         # Held, not simulated: a simulated send would mark the account contacted and count as delivered.
         await _db().enrollments.update_one({"id": enr["id"]}, {"$set": {"claim_until": None}})
@@ -546,12 +625,17 @@ async def send_step(enr: dict, settings: dict) -> str:
         if contact.get("email_status") != "valid" and settings.get("require_verified_email"):
             await _set_status(enr, "paused", "system", f"Re-verification came back {contact.get('email_status')}: held for a person to check", {"claim_until": None, "resume_at": None})
             return "held"
-    sequence = await _db().sequences.find_one({"id": enr["sequence_id"]}, {"_id": 0}) or {}
     from_addr = os.environ.get("EMAIL_FROM") or os.environ.get("SMTP_USER") or ""
     send = {"id": str(uuid.uuid4()), "enrollment_id": enr["id"], "contact_id": contact["id"], "company_id": enr.get("company_id"), "sequence_id": enr["sequence_id"],
             "variant": enr["variant"], "step": enr["step_index"] + 1, "email": contact["email"], "subject": step["subject"], "provider": provider, "sent_at": now_iso(),
             "channel": "email", "sending_domain": dl.domain_of(from_addr) if provider == "smtp" else (settings.get("instantly_sending_domain") if provider == "instantly" else "dry-run"),
             "model": enr.get("opener_model"), "prompt_version": enr.get("prompt_version"), "approved_by": enr.get("approved_by")}
+    if enr.get("provider_removed_at") and provider == "instantly":
+        # Handed over again after a pause: its own row, so the first hand-over's row doesn't block it.
+        send["idem_key"] = f"{dl.idem_key(enr['id'], send['step'])}:again:{enr['provider_removed_at']}"
+    if provider == "smtp":
+        from emailer import email_provider
+        send["transport"] = email_provider()  # smtp or resend: which bounce and reply feed applies (inbound_email.py)
     claimed = await dl.claim_send(send)
     if not claimed:
         # This step already has a send row: it went out (or may have). Move on rather than send it twice.
@@ -576,11 +660,14 @@ async def send_step(enr: dict, settings: dict) -> str:
     status = "handed_off" if provider == "instantly" else "sent" if provider == "smtp" else "simulated"
     await dl.finish_send(key, status, provider_ref=ref)
     send["status"] = status
-    await ledger.record(contact, "email", enr["id"], by="echolocate")
-    if enr["step_index"] == 0 and not contact.get("notice_sent_at") and provider != "dry_run":
+    if provider != "dry_run":  # a simulated send reached nobody: it neither owns the person's channel nor marks the account
+        await ledger.record(contact, "email", enr["id"], by="echolocate")
+    if enr["step_index"] == 0 and not contact.get("notice_sent_at") and provider != "dry_run" and settings.get("art14_notice", True):
         await _db().contacts.update_one({"id": contact["id"]}, {"$set": {"notice_sent_at": now_iso()}})  # Art. 14(3) clock stops
     if provider == "instantly":
-        await _set_status(enr, "active", "system", "Handed to Instantly (it sends every step)", {"step_index": len(enr["steps"]), "handed_off_at": now_iso(), "claim_until": None})
+        campaign = sequence.get("instantly_campaign_id") or settings.get("instantly_campaign_id")
+        await _set_status(enr, "active", "system", "Handed to Instantly (it sends every step)", {"step_index": len(enr["steps"]), "handed_off_at": now_iso(), "claim_until": None,
+                                                                                                "handed_from_step": enr["step_index"], "instantly_campaign": campaign, "provider_removed_at": None})
     else:
         nxt = enr["step_index"] + 1
         if nxt >= len(enr["steps"]):
@@ -589,11 +676,22 @@ async def send_step(enr: dict, settings: dict) -> str:
             started = datetime.fromisoformat(enr.get("first_sent_at") or now_iso())
             due = (started + timedelta(days=enr["steps"][nxt]["day"])).isoformat()
             await _set_status(enr, "active", "system", f"Step {nxt} sent", {"step_index": nxt, "next_send_at": due, "first_sent_at": enr.get("first_sent_at") or send["sent_at"], "claim_until": None})
-    if company and company.get("status") in rm.SYSTEM_STATUSES:
+    if company and company.get("status") in rm.SYSTEM_STATUSES and provider != "dry_run":
         await _db().companies.update_one({"id": company["id"]}, {"$set": {"status": "contacted"}})
         rs.companies_changed()
         await rs.add_history(company["id"], "system", "outbound", f"First email {'handed to Instantly' if provider == 'instantly' else provider} for {contact.get('name')}")
     return send["status"]
+
+
+def resolve_provider(enr: dict, sequence: dict, settings: dict) -> str:
+    """The provider for this enrollment's next step, decided at send time. LinkedIn always goes through Dripify. An
+    enrollment that has already sent a real step on a live provider keeps it (one sequence, one sender); otherwise the
+    sequence's provider, then the global one, applies as it is now."""
+    if (enr.get("channel") or "email") == "linkedin":
+        return "dripify"
+    if enr.get("first_sent_at") and enr.get("provider") not in (None, "dry_run"):
+        return enr["provider"]
+    return sequence.get("provider") or settings.get("provider") or "dry_run"
 
 
 async def _send_linkedin(enr: dict, contact: dict, company: Optional[dict], settings: dict) -> str:
@@ -618,6 +716,8 @@ async def _send_linkedin(enr: dict, contact: dict, company: Optional[dict], sett
             "variant": enr["variant"], "step": 1, "email": contact.get("email"), "subject": "LinkedIn sequence", "provider": "dripify", "channel": "linkedin",
             "campaign": campaign, "sent_at": now_iso(), "sending_domain": "linkedin", "model": enr.get("opener_model"), "prompt_version": enr.get("prompt_version"),
             "approved_by": enr.get("approved_by")}
+    if enr.get("provider_removed_at"):  # handed over again after a pause
+        send["idem_key"] = f"{dl.idem_key(enr['id'], 1)}:again:{enr['provider_removed_at']}"
     claimed = await dl.claim_send(send)
     if not claimed:
         await _set_status(enr, enr["status"], "system", "Already handed to Dripify: not sent again", release)
@@ -634,7 +734,8 @@ async def _send_linkedin(enr: dict, contact: dict, company: Optional[dict], sett
         raise
     await dl.finish_send(claimed["idem_key"], "handed_off", provider_ref=ref)
     await ledger.record(contact, "linkedin", enr["id"], by="echolocate")
-    await _set_status(enr, "active", "system", "Handed to Dripify (it runs the LinkedIn steps)", {"step_index": len(enr["steps"]), "handed_off_at": now_iso(), **release})
+    await _set_status(enr, "active", "system", "Handed to Dripify (it runs the LinkedIn steps)", {"step_index": len(enr["steps"]), "handed_off_at": now_iso(),
+                                                                                                "provider_removed_at": None, **release})
     if company and company.get("status") in rm.SYSTEM_STATUSES:
         await _db().companies.update_one({"id": company["id"]}, {"$set": {"status": "contacted"}})
         rs.companies_changed()
@@ -670,12 +771,13 @@ async def tick() -> dict:
     settings = await compliance.outbound_settings()
     counts = {"sent": 0, "stopped": 0, "errors": 0, "resumed": 0, "held": 0}
     now = _now()
-    async for e in _db().enrollments.find({"status": "paused", "resume_at": {"$lte": now.isoformat()}}, {"_id": 0, "id": 1, "paused_from": 1, "first_sent_at": 1}):
+    async for e in _db().enrollments.find({"status": "paused", "resume_at": {"$lte": now.isoformat()}},
+                                          {"_id": 0, "id": 1, "paused_from": 1, "first_sent_at": 1, "provider_removed_at": 1, "channel": 1, "steps": 1}):
         if e.get("paused_from") == "pending_approval":
             await _set_status(e, "pending_approval", "system", "Pause ended: back in the approval queue", {"resume_at": None, "paused_from": None})
         else:
             await _set_status(e, "active" if e.get("first_sent_at") else "scheduled", "system", "Resumed after pause",
-                              {"next_send_at": now.isoformat(), "resume_at": None, "paused_from": None})
+                              {"next_send_at": now.isoformat(), "resume_at": None, "paused_from": None, **await _resume_fields(e)})
         counts["resumed"] += 1
     if now.weekday() == 0 and now.hour >= 6:
         state = await _db().settings.find_one({"key": "learning"}, {"_id": 0}) or {}
@@ -684,6 +786,14 @@ async def tick() -> dict:
                 await learn()
             except Exception:  # noqa: BLE001
                 logger.exception("weekly learning failed")
+    ab = await _db().settings.find_one({"key": "ab_update"}, {"_id": 0}) or {}
+    if (ab.get("last_run") or "")[:10] != now.date().isoformat():
+        # A/B tests are checked once a day (they used to wait for a manual tick nobody ran, so none ever concluded).
+        await _db().settings.update_one({"key": "ab_update"}, {"$set": {"last_run": now.isoformat()}}, upsert=True)
+        try:
+            await ab_update()
+        except Exception:  # noqa: BLE001
+            logger.exception("A/B update failed")
     try:
         import retention
         await retention.run_if_due(settings)
@@ -704,8 +814,9 @@ async def tick() -> dict:
         if room == 0:
             run["counts"] = {**counts, "skipped": "daily cap reached"}
             return run["counts"]
-        due = await _db().enrollments.find({"status": {"$in": ["scheduled", "active"]}, "next_send_at": {"$lte": now.isoformat()}, "provider": {"$ne": "instantly"}}, {"_id": 0}).sort("next_send_at", 1).to_list(room)
-        due += await _db().enrollments.find({"status": "scheduled", "provider": "instantly"}, {"_id": 0}).to_list(max(0, room - len(due)))
+        # Every provider alike (it is chosen per send); an enrollment Instantly or Dripify runs has nothing left for us to send.
+        due = await _db().enrollments.find({"status": {"$in": ["scheduled", "active"]}, "next_send_at": {"$lte": now.isoformat()}, "handed_off_at": None},
+                                           {"_id": 0}).sort("next_send_at", 1).to_list(room)
         for e in due[:room]:
             if e["step_index"] >= len(e["steps"]):
                 continue
@@ -1620,6 +1731,9 @@ async def list_enrollments(status: Optional[str] = None, company_id: Optional[st
     return {"items": items, "total": total}
 
 
+EDITABLE = ("pending_approval", "scheduled", "paused")
+
+
 class EnrollmentPatch(BaseModel):
     action: Literal["approve", "reject", "pause", "resume", "stop", "edit"]
     steps: Optional[List[Dict[str, object]]] = None
@@ -1641,6 +1755,9 @@ async def patch_enrollment(enr_id: str, body: EnrollmentPatch, user: dict = Depe
     if not e:
         raise HTTPException(status_code=404, detail="Enrollment not found")
     if body.action == "edit":
+        # Only a draft that hasn't started sending can change: what was approved is what goes out.
+        if e["status"] not in EDITABLE or e.get("first_sent_at") or e.get("handed_off_at"):
+            raise HTTPException(status_code=409, detail="Only drafts that haven't started sending can be edited. Stop this one and enrol the person again to change it.")
         sets: dict = {}
         if body.steps is not None:
             steps = [{"day": int(s.get("day") or 0), "subject": str(s.get("subject") or "")[:300], "body": str(s.get("body") or "")[:5000]} for s in body.steps]
@@ -1651,6 +1768,9 @@ async def patch_enrollment(enr_id: str, body: EnrollmentPatch, user: dict = Depe
             if rm.find_competitors(body.opener):
                 raise HTTPException(status_code=422, detail="The opener names a competitor.")
             sets["opener"] = body.opener
+            if body.steps is None and e.get("opener") and body.opener != e["opener"]:
+                # The opener lives inside the rendered emails (SMTP sends the step body): change it there too.
+                sets["steps"] = [{**st, "body": (st.get("body") or "").replace(e["opener"], body.opener)} for st in e.get("steps") or []]
         if sets:
             # A person's edit is grounded like a model's draft: a wrong figure typed by hand is still wrong.
             import grounding
@@ -1660,7 +1780,19 @@ async def patch_enrollment(enr_id: str, body: EnrollmentPatch, user: dict = Depe
             sets["grounding"] = grounding.check(text, prospect_evidence=ev.get("prospect") or [], solix_evidence=(ev.get("solix") or []) + approved_templates,
                                                 company=e.get("company_name"), person=e.get("contact_name")) if ev else e.get("grounding")
             sets["edited_by"] = user["email"]
-        await _set_status(e, e["status"], user["email"], "Edited", sets)
+            # An approval covers the words that were approved: an edit sends the draft back for approval.
+            settings = await compliance.outbound_settings()
+            if e.get("approved_by") or e["status"] == "scheduled":
+                sets.update({"approved_by": None, "approved_at": None, "approval_record": None})
+            status = e["status"]
+            if settings.get("approval_required", True):
+                if status == "scheduled":
+                    status = "pending_approval"
+                elif status == "paused":
+                    sets["paused_from"] = "pending_approval"
+        else:
+            status = e["status"]
+        await _set_status(e, status, user["email"], "Edited", sets)
     elif body.action == "approve":
         if e["status"] != "pending_approval":
             raise HTTPException(status_code=409, detail="Only enrollments waiting for approval can be approved")
@@ -1692,7 +1824,7 @@ async def patch_enrollment(enr_id: str, body: EnrollmentPatch, user: dict = Depe
             await _set_status(e, "pending_approval", user["email"], "Resumed: back in the approval queue", {"resume_at": None, "paused_from": None})
         else:
             await _set_status(e, "active" if e.get("first_sent_at") else "scheduled", user["email"], "Resumed",
-                              {"next_send_at": now_iso(), "resume_at": None, "paused_from": None})
+                              {"next_send_at": now_iso(), "resume_at": None, "paused_from": None, **await _resume_fields(e)})
     elif body.action == "stop":
         await _set_status(e, "stopped", user["email"], body.reason or "Stopped by hand")
     return await _db().enrollments.find_one({"id": enr_id}, {"_id": 0})
@@ -1926,6 +2058,10 @@ async def instantly_webhook(request: Request, x_solix_webhook_secret: Optional[s
     enr = await _db().enrollments.find_one({"contact_id": contact["id"]}, {"_id": 0}, sort=[("created_at", -1)])
     account = p.get("email_account") or p.get("from_email") or ""
     sending_domain = account.rsplit("@", 1)[-1].lower() if "@" in account else None
+    if sending_domain:
+        settings = await compliance.outbound_settings()
+        if not settings.get("instantly_sending_domain"):  # learned once, so go-live and per-domain health can see Instantly
+            await compliance.save_outbound_settings({"instantly_sending_domain": sending_domain})
     if event == "email_sent" and enr:
         # The hand-off row stands for step 1; later steps get their own row. One email, one row: rates stay honest.
         step_n = int(step) if str(step or "").isdigit() else None

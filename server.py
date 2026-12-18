@@ -28,6 +28,7 @@ from site_settings import public as site_router, admin as site_admin_router
 from seo import router as seo_router
 from radar import router as radar_router
 from outbound import router as outbound_router, webhooks as outbound_webhooks
+import inbound_email  # noqa: E402
 from compliance import router as compliance_router, public as outbound_public
 import ops
 import mcp_server
@@ -261,6 +262,7 @@ app.include_router(seo_router)
 app.include_router(radar_router)
 app.include_router(outbound_router)
 app.include_router(outbound_webhooks)
+app.include_router(inbound_email.webhooks)  # Resend bounces and complaints, SMTP replies and delivery reports
 app.include_router(outbound_public)
 app.include_router(compliance_router)
 app.include_router(pipeline.router)
