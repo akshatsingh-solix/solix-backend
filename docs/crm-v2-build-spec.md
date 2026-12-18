@@ -692,3 +692,65 @@ Decisions
 - **Promo codes**: a save keeps the server's `uses` and any `max_uses` the form didn't send. A `$inc` landing between the read and the write of one save can still be lost; that window is a few milliseconds.
 - **Outbox keys**: an atomic insert-if-missing plus a unique partial index `key_unique` (string keys only), replacing `key_1`. If older duplicates stop the unique index from building, the plain index is put back and a warning is logged. Only the index changes; no item is deleted. The Digiprise record outbox from BE4 is unchanged; its replay paths still reset items in place.
 - **Lifespan**: `server.py` uses a FastAPI lifespan in place of `on_event`. The e2e suites (`test_iteration2/3`, `test_solix_api`) read only `REACT_APP_BACKEND_URL` and `E2E_ADMIN_*`, with no `/app` paths.
+
+### BE6: outbound, Radar and compliance fixes (MarkHub-how-it-works §7)
+
+Every listed High and Medium item was checked against the code first. None had been fixed by an earlier step, so all were done here.
+
+**Outbound**
+- **Provider at send time.** `outbound.resolve_provider` runs on every step:
+  - LinkedIn goes to Dripify.
+  - A live provider that has already sent a real step is kept.
+  - Otherwise the sequence's provider is used, then the setting, then `dry_run`.
+  - A dry-run enrollment that becomes live starts again at step 0, because the simulated steps reached nobody. Its simulated `sends` rows are taken over (`claim_send`), so nothing is sent twice.
+  - A dry run no longer writes the ledger or marks the account "contacted". `test_radar_echolocate` was updated for this deliberate change.
+- **Full gate at send time.** `compliance.gate` runs again before each step. A failure pauses the enrollment ("Held at send time: ...", `paused_from` kept); it does not stop it, so a person can fix the cause and resume. `test_echolocate_hardening` stubs the gate because its enrollments are bare fixtures.
+- **Edits.**
+  - Only `pending_approval`, `scheduled` or `paused` enrollments that have never sent or been handed off can be edited; anything else returns 409.
+  - An edit clears `approved_by`, `approved_at` and `approval_record`. When approval is required, a scheduled draft goes back to `pending_approval`.
+  - An opener-only edit replaces the old opener inside each step body, which is what SMTP sends.
+- **Halts reach Instantly and Dripify.** Pause, stop and reply (including objection, OOO and inbound engagement) on a handed-off enrollment queue `instantly_remove` / `dripify_remove` in the outbox and stamp `provider_removed_at`.
+  - Instantly deletes the lead from that campaign only (`/leads/list` filtered by email, then `DELETE /leads/{id}`).
+  - Dripify: `DRIPIFY_REMOVE_PATH`, default `/campaigns/{campaign}/leads/remove`. This is unconfirmed, so check it against Dripify's API docs.
+  - Resume hands off again from the step after the last one delivered, with a fresh idempotency key.
+- **Instantly hand-off.** Each `body_N` now ends with the same footer SMTP mail carries: postal address and unsubscribe link, plus the Art. 14 notice on the first touch when that is on. They are also sent as `footer` and `footer_first`.
+- **Instantly sending domain.** `instantly_sending_domain` can be set in outbound settings (lowercased, domain-validated). If unset, it is learned from the webhook's `email_account`.
+- **A/B tests.** `outbound.tick` runs `ab_update` once a day (`settings.key = ab_update`).
+- **Bounces and replies for SMTP/Resend** (new `inbound_email.py`):
+  - `POST /api/outbound/webhooks/resend` is Svix-signed (`RESEND_WEBHOOK_SECRET`, 5-minute tolerance). Hard bounces mark the send `bounced`, mark the email invalid, suppress it as "bounced" and feed the email-source score. Complaints suppress with the sending domain. Soft bounces are ignored. Deliveries mark sent rows as delivered.
+  - `POST /api/outbound/webhooks/inbound-email` takes a header secret (`INBOUND_EMAIL_SECRET`) and a raw MIME message or parsed JSON/form fields. RFC 3464 delivery reports (and `X-Failed-Recipients`) become bounces. Auto-submitted mail other than OOO is ignored. Anything else is a reply, with the quoted original stripped, and goes to `outbound.handle_reply`.
+  - IMAP (`IMAP_HOST`, `IMAP_USER`, `IMAP_PASSWORD`, optional `IMAP_PORT`, `IMAP_FOLDER`) is polled every ten minutes from the ops loop, 50 unread messages at a time, in a thread.
+  - Every path dedupes through `webhook_events` (one small doc per event).
+
+**Compliance**
+- `POST /api/admin/compliance/kill-switches` takes `paused`, `enroll_hold`, `linkedin_paused`, `sending_enabled` and `reason`.
+  - Any admin can switch in the safe direction (pause, hold, turn sending off) during an incident.
+  - Switching back needs the core "sending" control; otherwise 403.
+  - The full settings PUT stays owner-only.
+  - Frontend follow-up: the stop buttons should call this endpoint.
+- `PUT /api/admin/compliance/retention {enforce}` is for admin or compliance roles.
+- `compliance.source_label` never returns a raw source value. Unknown sources read as "public business sources".
+- Erasure also deletes `outreach_ledger` rows by the person's email and LinkedIn keys.
+
+**Radar**
+- **reps_see_own_only** was never read: `radar_settings()` dropped the key. It is now in `DEFAULT_RADAR`. Scope is enforced on:
+  - reps, confirm (audit included), signals, research (list, create and patch), promote;
+  - `legacy.json`, `export.xlsx` and digest preview (403 for another owner).
+- **Provider test** checks headroom first: "Not tested, to save credits". A successful test is charged.
+- **Cooldowns** of 5 minutes or more are saved in a new small `provider_cooldowns` collection (no index; expired rows are deleted on load) and reloaded after a restart.
+- **DNS fingerprints** match whole host labels, or a dotted pattern as the host or a parent domain. Short patterns no longer match inside other words.
+- **Intent CSV size** takes the lower bound of a range ("1,001-5,000" is read as 1001; "10K+" as 10000).
+- **Draft deep dives** add no points. Only approved research scores.
+- **Digiprise "lost"**: a status set from Digiprise is stamped `status_from_crm` and worked out again on each recompute, so an aged-out loss clears. A person's manual status clears the stamp.
+- **Run now and the scheduled run.**
+  - Only runs by `schedule`/`scheduler`/`system` (or with no `by`) count for the day's scheduled slot, so the digest still goes out.
+  - A lease in `settings` (`radar_run_lease`), renewed by the heartbeat, allows one run at a time: Run now returns 409 and the scheduler waits.
+  - A resume only takes over a stale run of the same kind.
+- **crt.sh** is no longer "always on". It follows `RADAR_KEYLESS_SOURCES`, which tests turn off, so the suite makes no crt.sh call.
+
+**Product fit**
+- `crm.rollup_companies` keeps up to 20 product names from won deals (`won_products`, not stored when empty).
+- `radar_summary` maps them to product_fit slugs (`product_fit.crm_product_slug`: a name table, then keyword fallbacks).
+- `recommend` treats CRM customers and their won products as owned. This gives up-sell and cross-sell plays instead of a re-pitch.
+
+**New env vars:** `RESEND_WEBHOOK_SECRET`, `INBOUND_EMAIL_SECRET`, `IMAP_HOST`, `IMAP_PORT`, `IMAP_USER`, `IMAP_PASSWORD`, `IMAP_FOLDER`, `DRIPIFY_REMOVE_PATH`.

@@ -589,10 +589,11 @@ async def rollup_companies() -> int:
     agg: Dict[str, dict] = {}
     async for d in db.crm_deals.find({"company_id": {"$ne": None}, "in_source": {"$ne": False}},
                                      {"_id": 0, "id": 1, "company_id": 1, "stage_group": 1, "amount": 1, "stage_label": 1, "closed_on": 1, "owner": 1,
-                                      "close_date": 1, "name": 1, "loss_reason": 1, "no_opp_reason": 1, "created_date": 1, "stage_order": 1}):
+                                      "close_date": 1, "name": 1, "loss_reason": 1, "no_opp_reason": 1, "created_date": 1, "stage_order": 1,
+                                      "line_products": 1, "products": 1}):
         a = agg.setdefault(d["company_id"], {"deal_count": 0, "open_deal_count": 0, "open_amount": 0.0, "won_deal_count": 0, "won_amount": 0.0,
                                              "lost_deal_count": 0, "last_won_on": None, "last_closed_on": None, "last_closed_group": None,
-                                             "open_deals": [], "last_deal_on": None, "last_loss_reason": None})
+                                             "open_deals": [], "last_deal_on": None, "last_loss_reason": None, "won_products": []})
         await ops.breathe()
         a["deal_count"] += 1
         amt = d.get("amount") or 0
@@ -606,6 +607,11 @@ async def rollup_companies() -> int:
         elif g == "won":
             a["won_deal_count"] += 1
             a["won_amount"] += amt
+            # What the customer bought (the deal's product lines, else the imported product field): Radar's product fit
+            # turns these into up-sell and cross-sell plays instead of re-pitching them.
+            for p in d.get("line_products") or d.get("products") or []:
+                if p and p not in a["won_products"] and len(a["won_products"]) < 20:
+                    a["won_products"].append(p)
             a["last_won_on"] = max(filter(None, [a["last_won_on"], d.get("closed_on")]), default=None)
         elif g == "lost":
             a["lost_deal_count"] += 1
@@ -614,15 +620,15 @@ async def rollup_companies() -> int:
             a["last_loss_reason"] = d.get("loss_reason") or d.get("no_opp_reason")
     ops_ = []
     async for c in db.crm_companies.find({"merged_into": {"$exists": False}}, {"_id": 0, "id": 1, "deal_count": 1, "open_amount": 1, "won_amount": 1, "open_deal_count": 1, "won_deal_count": 1,
-                                              "last_closed_on": 1, "is_customer_source": 1, "is_customer": 1, "lost_deal_count": 1}):
+                                              "last_closed_on": 1, "is_customer_source": 1, "is_customer": 1, "lost_deal_count": 1, "won_products": 1}):
         a = agg.get(c["id"]) or {"deal_count": 0, "open_deal_count": 0, "open_amount": 0.0, "won_deal_count": 0, "won_amount": 0.0, "lost_deal_count": 0,
                                  "last_won_on": None, "last_closed_on": None, "last_closed_group": None, "open_deals": [], "last_deal_on": None,
-                                 "last_loss_reason": None}
+                                 "last_loss_reason": None, "won_products": []}
         a["open_deals"] = sorted(a["open_deals"], key=lambda x: -(x["order"]))[:5]
         a["open_amount"], a["won_amount"] = round(a["open_amount"], 2), round(a["won_amount"], 2)
         a["is_customer"] = bool(a["won_deal_count"] or c.get("is_customer_source"))
         if any((c.get(k) or None) != (a.get(k) or None) for k in ("deal_count", "open_amount", "won_amount", "open_deal_count", "won_deal_count",
-                                                                  "last_closed_on", "is_customer", "lost_deal_count")) or a["open_deal_count"]:
+                                                                  "last_closed_on", "is_customer", "lost_deal_count", "won_products")) or a["open_deal_count"]:
             sets = {k: v for k, v in a.items() if v not in (None, 0, 0.0, [], False)}  # a company without deals stores none of these
             gone = {k: "" for k in a if k not in sets}
             ops_.append(UpdateOne({"id": c["id"]}, {"$set": sets, "$unset": gone} if sets and gone else ({"$set": sets} if sets else {"$unset": gone})))
@@ -638,8 +644,10 @@ async def rollup_companies() -> int:
 
 def radar_summary(c: dict) -> dict:
     """What a Radar account needs to know about its Digiprise record."""
+    import product_fit
     od = (c.get("open_deals") or [None])[0]
-    return {"company_id": c["id"], "name": c.get("name"), "owner": c.get("owner"), "owner_active": c.get("owner_active", True),
+    won = product_fit.crm_product_slugs(c.get("won_products"))
+    return {**({"won_products": won} if won else {}), "company_id": c["id"], "name": c.get("name"), "owner": c.get("owner"), "owner_active": c.get("owner_active", True),
             "open_deal_count": c.get("open_deal_count") or 0, "open_amount": c.get("open_amount") or 0,
             "open_stage": (od or {}).get("stage"), "open_deal": (od or {}).get("name"), "open_owner": (od or {}).get("owner"),
             "won_deal_count": c.get("won_deal_count") or 0, "won_amount": c.get("won_amount") or 0, "last_won_on": c.get("last_won_on"),
@@ -658,7 +666,7 @@ async def sync_radar() -> int:
     keys = {cm.company_key(r.get("name")) for r in radar}
     fields = {"_id": 0, "id": 1, "name": 1, "domain": 1, "key": 1, "owner": 1, "owner_active": 1, "open_deal_count": 1, "open_amount": 1, "open_deals": 1,
               "won_deal_count": 1, "won_amount": 1, "last_won_on": 1, "last_closed_on": 1, "last_closed_group": 1, "last_loss_reason": 1, "is_customer": 1,
-              "lifecycle_stage": 1, "radar_company_id": 1, "deal_count": 1}
+              "lifecycle_stage": 1, "radar_company_id": 1, "deal_count": 1, "won_products": 1}
     by_dom, by_key = {}, {}
     async for c in db.crm_companies.find({"$or": [{"domain": {"$in": list(doms)}}, {"key": {"$in": list(keys)}}], "merged_into": {"$exists": False}}, fields):
         if c.get("domain"):
