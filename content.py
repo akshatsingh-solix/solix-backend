@@ -110,6 +110,15 @@ def file_url(f: dict, token: Optional[str] = None) -> str:
     return f"{base}?t={token}" if token else base
 
 
+TEASER_BLOCKS = 3  # what a gated item shows before the form (the site shows the first three blocks)
+
+
+def teaser(body: str, blocks: int = TEASER_BLOCKS) -> str:
+    """The opening of a gated item's text: its first few blocks (paragraphs, headings, lists)."""
+    parts = [p for p in re.split(r"\n\s*\n", body or "") if p.strip()]
+    return "\n\n".join(parts[:blocks])
+
+
 async def _public_view(doc: dict, full: bool, files: Optional[dict] = None) -> dict:
     out = {k: doc.get(k) for k in (
         "id", "slug", "type", "title", "summary", "tag", "products", "industries", "author", "author_role",
@@ -118,7 +127,11 @@ async def _public_view(doc: dict, full: bool, files: Optional[dict] = None) -> d
     )}
     out["date"] = (doc.get("publish_at") or doc.get("published_at") or "")[:10]
     if full:
-        out["body"] = doc.get("body") or ""
+        if doc.get("gated"):
+            # Gated text is never public: the teaser here, the rest from /unlock after the form.
+            out["body"], out["body_gated"] = teaser(doc.get("body") or ""), True
+        else:
+            out["body"] = doc.get("body") or ""
     if doc.get("file_id"):
         f = files.get(doc["file_id"]) if files is not None else await db.files.find_one({"id": doc["file_id"]}, {"_id": 0, "data": 0})
         if f:
@@ -138,10 +151,13 @@ async def withdrawn_builtins() -> list:
     return await cache.memo("content", "withdrawn", 30, produce)
 
 
+MAX_PUBLISHED = 10000  # the site pages through these with limit and offset
+
+
 async def published(full: bool) -> list:
     async def produce():
         now = now_iso()
-        docs = await db.content.find({"status": {"$in": ["published", "scheduled"]}, "publish_at": {"$lte": now}}, {"_id": 0} if full else LIST_FIELDS).sort("publish_at", -1).to_list(1000)
+        docs = await db.content.find({"status": {"$in": ["published", "scheduled"]}, "publish_at": {"$lte": now}}, {"_id": 0} if full else LIST_FIELDS).sort("publish_at", -1).to_list(MAX_PUBLISHED)
         # One query for every attached file, not one per item: each round trip to Atlas adds up.
         ids = [d["file_id"] for d in docs if d.get("file_id")]
         files = {f["id"]: f async for f in db.files.find({"id": {"$in": ids}}, {"_id": 0, "data": 0})} if ids else {}
@@ -153,13 +169,17 @@ async def published(full: bool) -> list:
 # --- Public -------------------------------------------------------------------
 
 @public.get("/content")
-async def list_content(request: Request, type: Optional[str] = None, product: Optional[str] = None, full: bool = False, limit: int = Query(200, ge=1, le=1000)):
+async def list_content(request: Request, type: Optional[str] = None, product: Optional[str] = None, full: bool = False,
+                       limit: int = Query(1000, ge=1, le=1000), offset: int = Query(0, ge=0, le=MAX_PUBLISHED)):
+    """Published items, newest first. One call returns at most `limit` (1000); the site pages on with `offset`, so
+    nothing older drops off however many items are published."""
     items = await published(full)
     if type:
         items = [i for i in items if i["type"] == type]
     if product:
         items = [i for i in items if product in (i.get("products") or [])]
-    return cache.cached_json(request, {"items": items[:limit], "withdrawn": await withdrawn_builtins()}, max_age=60, swr=86400)
+    return cache.cached_json(request, {"items": items[offset:offset + limit], "total": len(items), "withdrawn": await withdrawn_builtins()},
+                             max_age=60, swr=86400)
 
 
 @public.get("/content/{slug}")
@@ -177,20 +197,24 @@ class UnlockIn(BaseModel):
 
 @public.post("/content/{slug}/unlock")
 async def unlock(slug: str, body: UnlockIn):
-    """Release a gated file to someone who just submitted the download form."""
+    """Release a gated item to someone who just submitted the download form for it: {body} (the full text) and,
+    when it has a file, {url} (a signed link). The form must be for this item (its resource_slug) and under 24 h old."""
     doc = await db.content.find_one({"slug": slug}, {"_id": 0})
-    if not doc or not _is_live(doc) or not doc.get("file_id"):
+    if not doc or not _is_live(doc) or not (doc.get("file_id") or doc.get("gated")):
         raise HTTPException(status_code=404, detail="Not found")
     sub = await db.submissions.find_one({"id": body.submission_id, "type": "download"}, {"_id": 0})
-    if not sub:
+    if not sub or (sub.get("resource_slug") or "") != slug:
         raise HTTPException(status_code=403, detail="Please fill in the form to download this file.")
     age = datetime.now(timezone.utc) - datetime.fromisoformat(sub["created_at"])
     if age.total_seconds() > 24 * 3600:
         raise HTTPException(status_code=403, detail="This download link has expired. Please fill in the form again.")
-    f = await db.files.find_one({"id": doc["file_id"]}, {"_id": 0, "data": 0})
-    if not f:
-        raise HTTPException(status_code=404, detail="File not found")
-    return {"url": file_url(f, _signed(f["id"], 24 * 3600))}
+    out: dict = {"body": doc.get("body") or ""}
+    if doc.get("file_id"):
+        f = await db.files.find_one({"id": doc["file_id"]}, {"_id": 0, "data": 0})
+        if not f:
+            raise HTTPException(status_code=404, detail="File not found")
+        out["url"] = file_url(f, _signed(f["id"], 24 * 3600))
+    return out
 
 
 @public.get("/files/{file_id}/{name}")

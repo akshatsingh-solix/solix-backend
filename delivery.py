@@ -182,12 +182,14 @@ async def deliver_for_submission(sub: dict, base: str) -> None:
 
 @public.get("/content-access/{slug}")
 async def verify_access(slug: str, t: str = Query(min_length=8, max_length=200)):
-    """Check a link from a delivery email; for a gated CMS file, also return a fresh signed download link."""
+    """Check a link from a delivery email; for a gated CMS file, also return a fresh signed download link, and for
+    gated CMS text its full body (the public API only carries the teaser)."""
     if not _check_signed(f"access:{slug}", t):
         return {"ok": False}
     target = await _resolve(slug, None)
-    f = target["file"]
-    return {"ok": True, "url": file_url(f, _signed(f["id"], 24 * 3600)) if f else None}
+    f, doc = target["file"], target["doc"] or {}
+    return {"ok": True, "url": file_url(f, _signed(f["id"], 24 * 3600)) if f else None,
+            **({"body": doc.get("body") or ""} if doc.get("gated") else {})}
 
 
 # --- Admin ----------------------------------------------------------------------

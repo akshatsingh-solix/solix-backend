@@ -251,7 +251,9 @@ def test_files_gating_and_type_checks(client):
     assert pub["file"]["gated"] is True and "url" not in pub["file"]
     assert client.get(pdf["public_url"]).status_code == 403
     assert client.post("/api/content/ecs-datasheet/unlock", json={"submission_id": "made-up-id"}).status_code == 403
-    sub = client.post("/api/submissions", json={"type": "download", "email": "r@corp.com", "resource": "ECS datasheet"}).json()
+    other = client.post("/api/submissions", json={"type": "download", "email": "o@corp.com", "resource_slug": "another-asset"}).json()
+    assert client.post("/api/content/ecs-datasheet/unlock", json={"submission_id": other["id"]}).status_code == 403  # a form for another item
+    sub = client.post("/api/submissions", json={"type": "download", "email": "r@corp.com", "resource": "ECS datasheet", "resource_slug": "ecs-datasheet"}).json()
     url = client.post("/api/content/ecs-datasheet/unlock", json={"submission_id": sub["id"]}).json()["url"]
     got = client.get(url)
     assert got.status_code == 200 and got.content == PDF and got.headers["content-type"] == "application/pdf"

@@ -114,13 +114,36 @@ class Permanent(Exception):
 
 
 async def enqueue(target: str, event: str, payload: dict, key: Optional[str] = None) -> Optional[dict]:
-    """Queue one outbound delivery. `key` makes it idempotent (same key = sent once)."""
-    if key and await _db().ops_outbox.find_one({"key": key}, {"_id": 1}):
-        return None
+    """Queue one outbound delivery. `key` makes it idempotent (same key = sent once): an atomic insert-if-missing,
+    backed by a unique index on keyed items (ensure_outbox_index), so two callers at once can't both queue it."""
+    from pymongo.errors import DuplicateKeyError
     doc = {"id": str(uuid.uuid4()), "target": target, "event": event, "payload": payload, "key": key, "status": "pending", "attempts": 0,
            "next_attempt_at": now_iso(), "created_at": now_iso()}
-    await _db().ops_outbox.insert_one(dict(doc))
-    return doc
+    if not key:
+        await _db().ops_outbox.insert_one(dict(doc))
+        return doc
+    try:
+        res = await _db().ops_outbox.update_one({"key": key}, {"$setOnInsert": dict(doc)}, upsert=True)
+    except DuplicateKeyError:
+        return None
+    return doc if res.upserted_id is not None else None
+
+
+async def ensure_outbox_index() -> None:
+    """Keyed outbox items are unique (only items with a string key; the rest carry none). Replaces the old plain
+    `key_1` index. If existing duplicates keep the unique index from building, the plain one is put back and the
+    insert-if-missing in enqueue still applies. Only an index changes; no item is touched."""
+    coll = _db().ops_outbox
+    info = await coll.index_information()
+    if "key_unique" in info:
+        return
+    if "key_1" in info:
+        await coll.drop_index("key_1")
+    try:
+        await coll.create_index("key", name="key_unique", unique=True, partialFilterExpression={"key": {"$type": "string"}})
+    except Exception:  # noqa: BLE001 - duplicates from before: keep the lookup index, log, carry on
+        logger.warning("outbox keys are not unique yet (older duplicates); kept a plain index")
+        await coll.create_index("key", sparse=True)
 
 
 async def notify(channel: str, text: str, *, event: str = "message", key: Optional[str] = None, data: Optional[dict] = None) -> None:
@@ -574,9 +597,16 @@ async def list_outbox(status: Optional[str] = None, limit: int = Query(50, le=20
 
 @router.post("/outbox/{item_id}/retry", dependencies=[admin_only])
 async def retry_outbox(item_id: str):
-    res = await _db().ops_outbox.update_one({"id": item_id}, {"$set": {"status": "pending", "next_attempt_at": now_iso(), "attempts": 0}})
+    """Send a failed delivery again. Only a failed one (or a Digiprise dead letter): an item already sent or skipped
+    is never resent, and a pending one is already on its way."""
+    res = await _db().ops_outbox.update_one({"id": item_id, "status": {"$in": ["failed", "dead_letter"]}},
+                                            {"$set": {"status": "pending", "next_attempt_at": now_iso(), "attempts": 0, "lease_until": None},
+                                             "$unset": {"done_at": ""}})
     if not res.matched_count:
-        raise HTTPException(status_code=404, detail="Delivery not found")
+        item = await _db().ops_outbox.find_one({"id": item_id}, {"_id": 0, "status": 1})
+        if not item:
+            raise HTTPException(status_code=404, detail="Delivery not found")
+        raise HTTPException(status_code=409, detail=f"This delivery is {item.get('status')}: only failed deliveries can be retried.")
     return await process_outbox()
 
 

@@ -67,9 +67,11 @@ CONTROLS: Dict[str, dict] = {
     },
     "data_admin": {
         "label": "Bulk data changes",
-        "covers": "Radar bulk import and re-run, website migration, internal-traffic rules",
+        "covers": "Radar bulk import and re-run, starting a website migration, internal-traffic rules",
+        # Only starting a migration is core: its preview changes nothing and cancelling only stops one, so the
+        # people who may run migrations (editors) can always do both.
         "rules": [("POST", r"^/api/admin/radar/import"), ("PUT", r"^/api/admin/internal$"), ("POST", r"^/api/admin/internal/rescan"),
-                  ("POST", r"^/api/admin/migrations")],
+                  ("POST", r"^/api/admin/migrations/?$")],
     },
 }
 _COMPILED = [(key, m, re.compile(rx)) for key, spec in CONTROLS.items() for m, rx in spec["rules"]]

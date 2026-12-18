@@ -418,7 +418,6 @@ async def on_startup():
         db.suppression.create_index("domain", sparse=True),
         db.ops_runs.create_index([("job", 1), ("started_at", -1)]),
         db.ops_outbox.create_index([("status", 1), ("next_attempt_at", 1)]),
-        db.ops_outbox.create_index("key", sparse=True),
         db.radar_dns.create_index("domain", unique=True),
         db.ops_alerts.create_index([("code", 1), ("created_at", -1)]),
         db.webhook_events.create_index("received_at"),
@@ -455,6 +454,7 @@ async def on_startup():
         db.idempotency.create_index("key", unique=True),  # a retried write runs once (resilience.py)
         db.idempotency.create_index("expires_at", expireAfterSeconds=0),
     ))
+    await _step("outbox key index", ops.ensure_outbox_index())  # keyed deliveries unique (replaces the plain key index)
     await _step("internal traffic indexes", internal_traffic.ensure_indexes())
     await _step("crm indexes", crm.ensure_indexes())
     await _step("crm log indexes", asyncio.gather(db.crm_webhook_events.create_index("key", unique=True), db.crm_webhook_events.create_index("at"),
