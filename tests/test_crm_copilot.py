@@ -108,9 +108,17 @@ def test_no_private_provider_gives_a_clear_503(app, monkeypatch):
     monkeypatch.setattr(llm, "configured_providers", lambda: _providers("groq", "gemini"))
     r = client.post("/api/admin/crm/copilot/messages", json={"message": "How much did we win?"})
     assert r.status_code == 503
-    assert r.json()["detail"]["code"] == "copilot_not_configured" and "Settings > AI" in r.json()["detail"]["message"]
+    assert r.json()["detail"]["code"] == "copilot_not_configured" and "allow the providers Sol already uses" in r.json()["detail"]["message"]
     s = client.get("/api/admin/crm/copilot/suggestions").json()
     assert s["ready"] is False and s["code"] == "copilot_not_configured" and s["suggestions"]
+    # The admin allows the providers Sol already uses (the control in the not-ready card): it answers from then on.
+    put = client.put("/api/admin/crm/copilot/settings", json={"privacy": "any"}).json()
+    assert put["ready"] is True and put["privacy"] == "any" and put["answer_chain"][0].startswith("groq/")
+    client.put("/api/admin/crm/copilot/settings", json={"privacy": "private_only"})
+    # No provider set up at all: say that, not "mark one private".
+    monkeypatch.setattr(llm, "configured_providers", lambda: [])
+    msg = client.get("/api/admin/crm/copilot/settings").json()["message"]
+    assert "No AI provider is set up on the server" in msg
 
 
 def test_settings_are_admin_only_and_live_in_sol_control(app, monkeypatch):
