@@ -269,3 +269,94 @@ Fix every **High** and **Medium** item in `/home/user/MarkHub-how-it-works.md` �
 - Frontend `CI=false yarn build` passes.
 - `docs/crm.md`, `docs/GO-LIVE.md` (Digiprise runbook) and `.env.example` are updated.
 - Nothing destroys data at startup.
+
+## 11. The real Digiprise export (16 Dec 2026) and metric integrity
+
+The owner supplied a fresh export: `/tmp/claude-0/s/999354947863/scratchpad/dpdata/raw/` (Company, Contact and Deal CSVs).
+
+**DATA SAFETY:** both repos are public.
+- Never commit these files, or any value taken from them: names, emails, phones, company names, domains, deal names, amounts, notes.
+- Test fixtures must be synthetic: invented names that reproduce the *patterns*.
+- Report findings in aggregate (counts and percentages only).
+- Load the real files only locally (mongomock or a local mongod) for validation.
+
+Facts from profiling. The build must handle all of these:
+
+**Deals** (2,808 rows, 158 cols, multi-line Notes fields)
+- **No Deal ID and no Company ID.** The company is the text column `Associated Company` (96% filled). The contact is the text column `contact`, only 24% filled and sometimes junk like ".".
+- `Number of Associated Contacts` and `Number of Associated Line Items` exist, but the associations themselves are not exported.
+- **Pipeline** values: `S` (2,730; this is the main/Commercial pipeline), `VVP` (69), `Partner Pursuits` (8), and blank (1). Pipelines are data driven:
+  - seed `commercial` (aliases "S", "Commercial", "Sales", digiprise_id 7), `vvp` (8), `japan` (9) and `partner_pursuits`;
+  - any unknown pipeline value creates an inactive pipeline that an admin maps.
+- **Stages** use today's labels; the column names show HubSpot-style "(S)" suffixes, e.g. `Date entered "Closed Won (S)"`. Map stage names case- and suffix-insensitively. `Date entered current stage` and `Time in current stage` exist: use them for days-in-stage.
+- **Amounts:**
+  - `Total Amount` (100%), `Amount in company currency` (88%) and `Currency Code`. Currency is blank on 95%: treat blank as USD and flag it.
+  - The deal is split by type into `LicenseAmount` (85%), `ServiceAmount` (87%) and `SupportAmount` (82%).
+  - The per-product licence columns are essentially empty.
+  - Also `Weighted amount`, `Forecast amount`, `Deal probability`, `AnnualRecurringRevenue` and `Term (Months)`.
+- **Products:** `Product(s)` is 90% filled, with 47 distinct product tokens. 187 deals list several products in one `;`-separated field (up to 13).
+  - Product inference must use these tokens (seed every one into the catalogue with its family).
+  - It must use the License/Service/Support split as the first source of value split: service products such as Services, CDP PS Services, Training, Solix Academy, Managed Services, AI PS Services and Migration services get ServiceAmount; licence products share LicenseAmount by list-price ratio else evenly; SupportAmount becomes a "Support" line in the family of the main licence product.
+  - Lines whose total does not equal Total Amount are flagged, and inferred lines stay `confirmed:false`.
+- **Forecast category** values: Closed Won/Closed won (case), Closed No Opp, Pipeline, Closed Lost, Upside, Probable, Not forecasted, Committed. Map these to commit / best_case / pipeline / omitted (Committed→commit, Probable→best_case, Upside→best_case, Pipeline→pipeline, Not forecasted→omitted).
+- **DealType** (Net New Prospect, Existing Customer: Services Only / Upsell-Cross-sell / Renewal, plus junk values) becomes a normalised `deal_type`. Junk values are flagged for review.
+- Other useful fields: `Deal Region`, `Country/Region`, `Account Owner` vs `Deal Owner`, `ClosingRep`, `Notes`, `Notes From DigiPrise`, `Next step`, MEDDIC fields, `PrimaryDealSource`, `Competition`, `No Opp Reason`, `LastModifiedDate`.
+- 18 duplicate deal names.
+
+**Companies** (93,188 rows)
+- No Company ID column. `Owner User Id` (66%) is the Digiprise USERID: seed the owner map from it together with `Company owner`.
+- 3,570 duplicate company names and 2,077 duplicate domains, so name-only matching of deals to companies is often ambiguous. Use the resolver's scoring (country/region, owner, `associateddeals`/`open_deals` counts, closed-won amount, domain) to choose between candidates. Anything below 0.9 confidence goes to Needs linking.
+- `Type`, `Lifecycle Stage`, `Is Named Account?`, `Health Status`, `Next Renewal Date`, `Total Revenue` and `closedwonamount` feed account health and renewals.
+
+**Contacts** (100,000 rows, exactly)
+- The file may have been cut at an export limit. Detect and warn when a file holds exactly 100,000 rows.
+- `Contact ID` (100%) is the Digiprise contactId: use it as the external id.
+- `Company name` is 85% filled, and 70% of those match the company file.
+- `company_domain` and `hs_email_domain` are present. `associateddeals` is a count.
+- `IS_DELETED` is present, and `Active` matters.
+
+**Metric integrity** (leadership has been misled by wrong numbers). Every KPI must be computed by one shared metrics module, and every KPI response carries a `quality` block: `{included, excluded:{reason:count}, assumed_usd, unconfirmed_lines, ambiguous_links}`. The UI shows it as a small "based on N deals · M excluded" note with a drill-down. Rules:
+- Count each deal once (dedupe by external id or claim). Legacy deals before the cut-off are excluded from trend KPIs but kept in history.
+- Won or lost in a period uses `closed_on`: the actual close date, else the date entered Closed Won/Lost, else the stage date, never a future date. Open pipeline excludes past-dated deals unless the user includes them, and they are flagged as overdue.
+- Amounts use USD-converted line values when lines exist, else Amount in company currency converted, else Total Amount (flagged).
+- Win rate = won / (won + lost) by count and by value. No-opp is excluded from win rate and shown separately.
+- Product-line metrics use line values. Deals without lines are "Unassigned", never split evenly.
+- Pipelines are reported separately and together; Partner Pursuits can be excluded with a toggle.
+- Owner metrics resolve owners through the owner map. Deactivated owners are shown as such.
+- A **Data health** page shows completeness and link quality: % deals with a confirmed account, % with a contact, % with confirmed product lines, currency-assumed count, ambiguous links, duplicates. Each figure has a "fix" queue link.
+
+**Real-data validation** (local only): load the three real files through the real import path into an in-memory database. Run link repair and product repair. Produce `/tmp/claude-0/s/999354947863/scratchpad/dpdata/report.md` containing aggregate before/after link quality, product tagging coverage, KPI totals with old vs new logic and their differences, and the queue sizes. Use it to tune thresholds. Commit only the code and threshold changes, never the data.
+
+## 12. Compare workspace (comparison windows and tabs)
+
+A dedicated **Compare** area in the CRM. It is the reporting workbench for filtering, sorting, date ranges and building reports.
+- **Up to 4 side-by-side panes** (tabs on narrow screens). Each pane has its own filter set:
+  - date range with presets (this/last month, quarter, half, year, YTD, custom; date basis created / close / closed_on / stage-entered);
+  - pipeline, stage group, owner/team, region/country, product line/product, deal type, source, forecast category, account segment, amount range, data-quality filter (confirmed only / include flagged).
+- Panes can be "period vs previous period", "vs same period last year", "rep vs rep", "product line vs product line", "region vs region", or fully custom.
+- **Measures:** count, amount, weighted, won, lost, win rate, average deal, cycle days, pipeline created, conversion between two stages, slipped, coverage. Grouping by any dimension, with an optional split.
+- **Output:** a chart (bar/line/stacked/funnel/waterfall) plus a sortable table with deltas (absolute and %) between panes, highlighting significant changes. Row drill-down opens the matching deal list (filters carried over), and deal lists are sortable and filterable on every column.
+- **Save as report** (name, shared or private, schedule an optional weekly email digest), export CSV/XLSX, a shareable URL (state in the query string), duplicate pane, reset.
+- **Backend:** one generic query endpoint `POST /api/admin/crm/query` `{measures, group_by, split_by, filters, date_basis, date_range, compare:[...]}`. It returns rows, totals, deltas and the `quality` block. It uses the shared metrics module, applies scope, and is safe (allow-listed fields and operators only, no raw Mongo from the client). Saved reports store this payload. The existing Compare/analytics endpoints are kept as thin wrappers.
+
+## 13. Sol for CRM (the Copilot)
+
+A staff-only AI assistant inside the CRM. It is a chat panel available on every CRM screen and a full page at `/admin/crm/copilot`. It is the same Sol brand, but a separate staff agent with access to the CRM. It must be the smartest one in the room: it answers from the live data, exactly, and shows its working.
+
+- **Grounding through tools, not guesswork.** Sol answers by calling tools that read the live CRM through the same scoped services the UI uses:
+  - the generic query (§12);
+  - deal, account, company and contact get/search;
+  - timeline/activities/notes search (text search over notes and activities);
+  - forecast, quota pace, signals, movement, board;
+  - data health;
+  - Radar account intel and EchoLocate status for linked accounts.
+
+  Numbers in answers must come from tool results. A final answer containing figures is checked against the tool outputs of that turn, and a mismatch triggers a retry.
+- **Agentic loop:** plan → call tools (several, in parallel when independent) → reason → answer, with a cap of 8 tool rounds. Streaming over SSE: status lines ("Reading 42 open deals…"), then the answer.
+- **Answers** include: inline charts (the chart spec is rendered by the UI with recharts), tables, and links/chips to the exact records ("Acme UK · $120k"). They also state the data-quality caveats from the `quality` block.
+- **Actions** (with confirmation, using the existing tool registry's dry-run + single-use confirmation pattern): create or save a report (writes `crm_reports` from a query payload and opens it in Compare), create a task, draft a follow-up note, set a reminder, open a filtered view. No silent writes. Destructive actions are never available to the Copilot.
+- **Knows the user:** scope (own/team/all) is enforced inside every tool; it never sees records the user cannot see. It knows the user's role, quota and today's date and period, and remembers the conversation (stored per user in `crm_copilot_threads`, 90-day retention). Each user's threads are private.
+- **Suggested questions** on open, e.g. "Who is behind quota?", "What should I focus on this week?", "Which deals slipped this month and why?", "Compare Q4 vs Q3 bookings by product line", "Create a report of open Archiving deals in EMEA over $100k", "Summarise everything about <account>".
+- **Models:** use `llm.py` with tool calling. CRM data is internal, so the Copilot uses only providers marked private or no-training (`privacy_mode: private_only`, configurable in Settings → AI). It does not fall back to free-tier providers unless an admin explicitly allows it. If none is configured, it shows a clear setup message. All calls are logged in `llm_calls`, and tool calls are audited in `tool_audit` with the user.
+- **Quality bar:** an eval set `evals/crm_copilot_golden.json` (synthetic fixture data, 40+ questions with exact expected numbers or records, including multi-step and comparison questions and permission tests). `evals/crm_copilot_eval.py` runs offline with a scripted fake LLM to check tool routing and number verification. The live mode is used when keys exist. The offline gates must pass in CI.
+- **UI:** a slide-over panel (Cmd/Ctrl+J) and a full page. Threads list, streaming answer, tool-progress lines, charts, record chips, "Save as report", "Open in Compare", copy, thumbs up/down feedback (stored and used to tune prompts). Light and dark themes.
