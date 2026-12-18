@@ -641,3 +641,21 @@ Decisions
 - Number check: every figure in the answer must appear in this turn's tool results (with rounding tolerance) or be a sum, difference, ratio or percentage change of two figures from one result. Dates, years and counts ≤ 12 are not checked. Up to 2 retries; what still fails is returned in `unverified` and flagged, never hidden.
 - Scope fix found by the scope tests: `GET /forecast` and pace with `owner=` set to a rep outside the caller's scope leaked that rep's quota. Quota names are now limited to the caller's scope (`crm_insights._named_owners`).
 - Retention: threads 90 days after the last message, feedback a year (storage.py rules, so the owner can see and adjust them).
+
+### BE-DATA: real export validation and tuning (§11)
+
+The owner's export of 16 Dec 2026 was loaded locally (never committed) through the chunked upload and import path. Link repair and product repair then ran as a dry run and as apply, followed by metrics, Data health and a shadow reconciliation against a fake Digiprise. The tests in `tests/test_crm_real_export.py` reproduce every pattern found, using invented data. Aggregate results are in the local report only.
+
+Decisions:
+- **CSV dialect.** Only the delimiter is sniffed. The header line has no quotes, so sniffing it chose `doublequote=False` and split every row that contained `""` or a multi-line note.
+- **The company export's "Owner User Id" holds a person's name.** That name seeds the owner map. A real ID is mapped only when at least 80% of its records agree on the owner. In shadow mode a name in that column never replaces the owner column.
+- **Twin deals.** The exact spelling of the name now breaks ties, so re-importing changes nothing.
+- **Queue tuning used more evidence, not lower thresholds.** Auto links still need 0.9 and fuzzy names are only ever suggested. The new evidence is:
+  - same-name accounts narrowed to those Digiprise counts deals on;
+  - the contact's region among several accounts on one domain;
+  - names of merged company rows kept as aliases (at most 20 per account);
+  - same-name accounts whose domains share one label grouped under one company.
+- **Needs product lines** leaves out closed lost and no-opportunity deals with no amount; the proposal stays on the deal. **Needs linking (contacts)** lists people with deals first, then the most recently active.
+- **Storage.** Accounts and contacts no longer store fingerprints; they are derived when needed.
+- **Analytics by pipeline.** Rows keep `pipeline_key` as `key` (for filters), and `label` is now the pipeline's name.
+- **After deploy, re-import the three files.** The old code split quoted rows into fragments, and the repair job cannot remove them. Re-importing claims the existing records and adds nothing twice. The contact export has exactly 100,000 rows (the export limit), so export it again in parts by created date.
