@@ -511,6 +511,8 @@ class Maps:
         if not uid and raw and (raw.lower() in self.owner_by_id or _looks_like_id(raw)):
             uid, base[raw_key] = raw, None  # the API's owner field holds the USERID
             base[id_key] = uid
+        if uid and raw and not cm.is_user_id(uid):
+            uid = None  # a person's name in the ID column is not the owner when the owner column has one (exports differ on 99%)
         if uid:
             e = self.owner_by_id.get(uid.lower())
             if e and (e.get("email") or e.get("name")):
@@ -1114,8 +1116,12 @@ async def classify(obj: str, recs: List[dict], run_id: str, maps: Maps, cfg: dic
         if status != "new":
             row["markhub_id"] = t["id"]
             old = t.get("old") or {}
+            if old.get("amount_source") == "lines" and old.get("source_amount") is not None:
+                old = {**old, "amount": old["source_amount"]}  # the amount Digiprise sent, not the sum of the split product lines
             diffs = [{"field": f, "markhub": old.get(f), "digiprise": n.get(f)} for f in COMPARE[obj]
                      if n.get(f) not in (None, "") and old.get(f) not in (None, "") and not _same(old.get(f), n.get(f))
+                     and not (obj == "company" and f == "name"  # 'Acme Inc' is 'Acme', and a row merged in on its domain keeps its name
+                              and cm.company_key(n[f]) in {cm.company_key(a) for a in [old[f], *(old.get("aliases") or [])]})
                      and not (f in ("stage", "owner") and n.get("_keep_" + f))]
             if diffs:
                 row["conflicts"] = diffs

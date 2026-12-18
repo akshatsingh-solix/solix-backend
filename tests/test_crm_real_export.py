@@ -164,6 +164,24 @@ def test_owner_user_id_holding_names_seeds_the_person_named_not_the_company_owne
     assert cm.is_user_id("PREP") and cm.is_user_id("1042") and not cm.is_user_id("Pat Rep") and not cm.is_user_id("pat@example.com")
 
 
+
+def test_shadow_owner_keeps_the_owner_column_when_the_id_column_holds_another_name(db):
+    imp("company", [{"Company name": "Firm A", "Company domain name": "firma.example", "Company owner": "Pat Rep", "Owner User Id": "Lee Admin"}])
+    run(crm_sync.seed_owner_map())
+    maps = run(crm_sync.load_maps())
+    named = maps.apply("company", {"owner_raw": "Pat Rep", "owner_user_id": "Lee Admin"})
+    assert named["owner_raw"] == "Pat Rep", "a name in the ID column replaced the record's owner: a shadow conflict on most companies"
+    assert maps.apply("company", {"owner_raw": None, "owner_user_id": "Lee Admin"})["owner_raw"] == "Lee Admin"
+
+
+
+def test_shadow_compares_the_amount_digiprise_sent_not_the_sum_of_split_lines(db):
+    row = deal("Orvik Retire", "Orvik Oil", amount="$100,000")
+    imp("deal", [row])
+    run(db.crm_deals.update_one({}, {"$set": {"amount": 100000.4, "amount_source": "lines", "source_amount": 100000.0}}))
+    counts = run(crm_sync.classify("deal", [row], "run1", run(crm_sync.load_maps()), run(crm.settings())))
+    assert counts.get("claim") == 1 and not counts.get("conflicts"), "cents lost splitting the amount over products showed as a conflict"
+
 # --- Identity -----------------------------------------------------------------------------------------------------------------
 
 def test_twin_deals_spelled_differently_are_unchanged_on_reimport(db):
@@ -211,6 +229,25 @@ def test_contact_on_a_domain_whose_account_has_a_longer_name_is_linked(db):
     assert find(db, "crm_links", {"kind": "contact_account", "from.id": rex["id"], "status": "suggested"})
     assert crm_links.similar_names("acme", "acme pharma") and crm_links.similar_names("acme pharmaceuticals", "acme pharmaceutical")
     assert not crm_links.similar_names("abb", "abbvie") and not crm_links.similar_names("apex", "vertex")
+
+
+@pytest.mark.parametrize("batch", [500, 1])
+def test_company_rows_merged_on_one_domain_keep_the_other_name_for_deals(db, monkeypatch, batch):
+    monkeypatch.setattr(crm, "BATCH", batch)  # same batch, and a later batch of the same file
+    rows = [{"Company name": "Tessaro Foods", "Company domain name": "tessaro.example"},
+            {"Company name": "Tessaro Food Ingredients", "Company domain name": "tessaro.example"},
+            {"Company name": "TESSARO FOODS INC", "Company domain name": "tessaro.example"}]
+    imp("company", rows)
+    acc = one(db, "crm_companies", {})
+    assert len(find(db, "crm_companies", {})) == 1 and acc["aliases"] == ["Tessaro Food Ingredients"]
+    again = imp("company", rows)
+    assert again.get("unchanged") == 1 and one(db, "crm_companies", {})["aliases"] == ["Tessaro Food Ingredients"], again
+    imp("deal", [deal("Tessaro retire", "Tessaro Food Ingredients")])
+    run(crm.relink())
+    d = one(db, "crm_deals", {})
+    assert d["company_id"] == acc["id"], "a deal naming the second company row went to a placeholder"
+    counts = run(crm_sync.classify("company", rows, "run1", run(crm_sync.load_maps()), run(crm.settings())))
+    assert counts.get("claim") == 3 and not counts.get("conflicts"), "the shadow report called the merged-in name a conflict"
 
 
 def test_contact_in_a_country_without_an_account_goes_to_the_account_in_its_region(db):

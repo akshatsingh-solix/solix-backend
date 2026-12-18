@@ -314,6 +314,17 @@ NOT_STORED = {
 }
 
 
+MAX_ALIASES = 20
+
+
+def _other_name(acc: dict, name: Optional[str]) -> bool:
+    """A second company row merged into this account (same domain) under another name: kept as an alias, so deals
+    that name that company still find the account. Real exports list one firm under several names on one domain."""
+    k = cm.company_key(name)
+    return bool(k) and k != cm.company_key(acc.get("name")) and len(acc.get("aliases") or []) < MAX_ALIASES \
+        and k not in {cm.company_key(a) for a in acc.get("aliases") or []}
+
+
 def _compact(doc: dict, obj: Optional[str] = None) -> dict:
     """Leave blank fields, and fields MarkHub doesn't use, out: the database's storage is limited."""
     drop = NOT_STORED.get(obj or "", set())
@@ -385,6 +396,8 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                 for k, v in doc.items():
                     if first.get(k) in _BLANK and v not in _BLANK and k != "extra":
                         first[k] = v
+                if obj == "company" and _other_name(first, doc.get("name")):
+                    first["aliases"] = [*(first.get("aliases") or []), doc["name"]]
                 counts["merged_duplicates"] += 1
                 continue
             old = t["old"]
@@ -393,8 +406,11 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                 continue
             if old and t["dup"]:  # the same record earlier in this file: the later row only fills blanks
                 sets = {k: v for k, v in _compact(doc, obj).items() if old.get(k) in _BLANK and k not in ("id", "match_key", "extra")}
-                if sets:
-                    ops_.append(UpdateOne({"id": old["id"]}, {"$set": sets}))
+                more = {"$addToSet": {"aliases": doc["name"]}} if obj == "company" and _other_name(old, doc.get("name")) else {}
+                if more:
+                    old["aliases"] = [*(old.get("aliases") or []), doc["name"]]
+                if sets or more:
+                    ops_.append(UpdateOne({"id": old["id"]}, {**({"$set": sets} if sets else {}), **more}))
                 counts["merged_duplicates"] += 1
                 continue
             if old:
