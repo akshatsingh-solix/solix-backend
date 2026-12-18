@@ -1160,6 +1160,7 @@ def preview_file(path: str, obj: Optional[str] = None, overrides: Optional[dict]
 # database (compressed), because the server's disk is wiped on a restart or deploy. A job whose heartbeat stops is
 # picked up again by the ops loop and continues from its checkpoint; linking runs once, after the last file.
 
+EXPORT_LIMITS = (100_000,)  # the contact export of 16 Dec 2026 stopped at exactly this many rows
 RUNNER = uuid.uuid4().hex  # this process
 STALE_SECONDS = 180  # no heartbeat for this long: the process that ran the job is gone
 OBJECT_ORDER = {"company": 0, "contact": 1, "deal": 2}
@@ -1282,9 +1283,12 @@ async def _run_rows(job: dict) -> None:
                               by=job.get("by") or "system", progress=progress, relink_after=False, skip_rows=skip, start_counts=start)
     finally:
         fh.close()
-    await db.crm_imports.update_one({"id": import_id, "status": "running"},
-                                    {"$set": {"status": "linking", "phase": "linking", "counts": counts, "rows_done": counts.get("read", 0),
-                                              "rows_finished_at": now_iso(), "heartbeat_at": now_iso()}})
+    sets = {"status": "linking", "phase": "linking", "counts": counts, "rows_done": counts.get("read", 0), "rows_finished_at": now_iso(),
+            "heartbeat_at": now_iso()}
+    if counts.get("read") in EXPORT_LIMITS:  # Digiprise cuts exports at a round limit: the file is probably not complete
+        sets["warning"] = (f"This file has exactly {counts['read']:,} rows, which looks like an export limit. Some records may be missing: "
+                           "export in parts (for example by created date) and import each part.")
+    await db.crm_imports.update_one({"id": import_id, "status": "running"}, {"$set": sets})
 
 
 async def _run_linking(jobs: List[dict]) -> None:

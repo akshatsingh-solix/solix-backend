@@ -360,3 +360,57 @@ A staff-only AI assistant inside the CRM. It is a chat panel available on every 
 - **Models:** use `llm.py` with tool calling. CRM data is internal, so the Copilot uses only providers marked private or no-training (`privacy_mode: private_only`, configurable in Settings → AI). It does not fall back to free-tier providers unless an admin explicitly allows it. If none is configured, it shows a clear setup message. All calls are logged in `llm_calls`, and tool calls are audited in `tool_audit` with the user.
 - **Quality bar:** an eval set `evals/crm_copilot_golden.json` (synthetic fixture data, 40+ questions with exact expected numbers or records, including multi-step and comparison questions and permission tests). `evals/crm_copilot_eval.py` runs offline with a scripted fake LLM to check tool routing and number verification. The live mode is used when keys exist. The offline gates must pass in CI.
 - **UI:** a slide-over panel (Cmd/Ctrl+J) and a full page. Threads list, streaming answer, tool-progress lines, charts, record chips, "Save as report", "Open in Compare", copy, thumbs up/down feedback (stored and used to tune prompts). Light and dark themes.
+
+## Build notes
+
+### BE1: identity, links, accounts and companies, link repair
+
+API notes for later steps and the frontend (all under `/api/admin/crm`):
+- `crm_links.py` holds identity (`Resolver`, `resolve_external(obj, external_id)`), the link engine (`plan_links`, `apply_plan`,
+  `link_all`, `link_some(deal_ids, contact_ids)`), organisations, merges, the Needs linking queue and the repair job. Its router is
+  included before `crm.router`.
+- Records: `origin` (`digiprise_csv|digiprise_api|markhub`) and `fingerprints` on every record. `match_key` stays as a plain
+  (no longer unique) index: `dp:<external id>` or the record's first fingerprint. Merged records are kept with `merged_into`
+  and `in_source:false`; readers filter `merged_into: {$exists: false}`. GET of a merged account or contact returns the kept one.
+- Accounts: `placeholder: true` for accounts made from a deal's company name; `aliases` remembers merged names (used for matching).
+  `organization_id` is the cache of the active `account_org` link.
+- Contacts: `company_link = {origin, confidence, evidence?}` is the badge for the contact's account link; `company_history` lists
+  previous accounts after a move. Deals: `primary_contact_id`, plus `company_external_id` and `contact_external_ids` (mapped
+  from "Associated Company ID" / companyId / accountId and "Associated Contact IDs" / contactIds).
+- New mapped fields: deal `pipeline_id`, `stage_id`, `owner_user_id`, `lead_source_id`; company `owner_user_id`; contact
+  `company_external_id`, `owner_user_id`, `status_id`, `source_id`, `inactive` (from "Active").
+- Endpoints: `GET/POST /organizations`, `GET/PATCH /organizations/{id}` (PATCH accepts `account_ids` to group accounts),
+  `POST /organizations/{id}/accounts` (country required), `POST /organizations/merge`; `POST /companies` (409 with
+  `detail.duplicates` unless `force`), `PATCH /companies/{id}` (`organization_id: ""` removes it from its company),
+  `POST /companies/merge`; `POST /contacts` (`company_id` required; 409 on an existing email unless `force`),
+  `PATCH /contacts/{id}` (`company_id` moves the person: a pinned manual link), `POST /contacts/merge`;
+  `GET /links?entity=deal:<id>` (also `?obj=&id=`), `POST /links` (`{kind, from:{obj,id}, to:{obj,id}, role?, primary?}`),
+  `PATCH /links/{id}` (`pinned`, `role`, `primary`), `DELETE /links/{id}`; `GET /review/links?kind=` (items grouped per record:
+  `{id, kind, from, current, suggestions[]}`), `POST /review/links/{link_id}` (`{action: accept|reject|pick, to_id?}`);
+  `POST /repair/links` (`{dry_run}` default true, 202, background), `GET /repair/runs` (`can_undo` on the newest applied run),
+  `GET /repair/runs/{id}` (report `{before, after, counts}`), `POST /repair/runs/{id}/undo` (202; `/repair/links/{id}/undo` also works).
+- `GET /deals/{id}` adds `links`, `organization`, and per contact `role`, `primary`, `link_id`, `linked_by`. `GET /companies/{id}` adds
+  `organization`, `siblings`, `links`, `placeholder`, and `deal_roles` per contact. `GET /contacts/{id}` adds `links` and `role`/`primary`
+  per deal. Every link carries `linked_by` (`Digiprise | you | manual | auto`) and `confidence`.
+- Roles allowed on deal contacts: primary, champion, economic_buyer, decision_maker, technical_buyer, influencer, user, blocker, other.
+
+Decisions (the simplest option that meets the brief):
+- Storage: a contact's confident auto or Digiprise account link is kept on the contact (`company_id` + `company_link`) instead of a
+  `crm_links` row (the export has ~100k contacts). Manual, suggested and rejected contact links are rows. `GET /links` shows the
+  implicit link with id `implicit:<contact id>`; PATCH/DELETE on it work (pinning makes it manual, deleting rejects it).
+- A deal whose account is uncertain is parked on a placeholder account (an active auto link, confidence 0.5, evidence
+  `placeholder`) so the EchoLocate gate and rollups still see it, and its candidate accounts are `suggested` rows. The queue lists
+  both. A placeholder nothing points at any more is removed on the next relink, and its name becomes an alias of the real account.
+- Accounts without a Digiprise ID are the same account when they share the domain (or, without a domain, the name key) and their
+  countries do not differ. Duplicate rows of one file merge field by field (first non-blank wins); a later file still updates values.
+- Deals without an ID are found by name + created date; when several deals share them, exact amount, amount bucket, company key,
+  owner, close date and stage choose. Exact twins resolve to a stable choice and are counted as `ambiguous_matches`.
+- Unpinned manual links rank below Digiprise links (pinned manual > Digiprise > unpinned manual > auto).
+- Repair cannot split accounts collapsed by older imports (the source rows were not kept). Re-importing the company file splits them
+  (the resolver keeps different countries apart); the report counts accounts on a bare public suffix.
+- Organisation grouping runs in the repair job only (not in every relink): same domain with several countries or IDs (0.95 when the
+  names start alike, else suggested), or the same name across countries (0.9 when the domains agree, else suggested). Suggested
+  companies carry `suggested: true` and are hidden from `GET /organizations` unless `include_suggested=true`.
+- Repair "undo" is allowed for the newest applied run only.
+- Account and contact edits in MarkHub are recorded in `local_edits`; protecting them from a later import is the Digiprise sync step.
+

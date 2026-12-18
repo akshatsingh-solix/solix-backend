@@ -75,7 +75,7 @@ async def ensure_indexes() -> None:
     await asyncio.gather(
         db.crm_external_ids.create_index([("obj", 1), ("system", 1), ("external_id", 1)], unique=True),
         db.crm_links.create_index("id", unique=True), db.crm_links.create_index([("from.id", 1), ("kind", 1)]),
-        db.crm_links.create_index([("to.id", 1), ("kind", 1)]), db.crm_links.create_index([("status", 1), ("kind", 1)]),
+        db.crm_links.create_index([("to.id", 1), ("kind", 1)]),
         db.crm_organizations.create_index("id", unique=True),
         db.crm_link_migrations.create_index([("run_id", 1), ("seq", 1)]), db.crm_repair_runs.create_index("id", unique=True),
     )
@@ -968,7 +968,7 @@ async def diagnostics() -> dict:
         "external_ids": await db.crm_external_ids.count_documents({}),
     }
     for obj in ("deal", "company", "contact"):
-        out[f"{obj}s_without_external_id"] = await db[COLL[obj]].count_documents({"external_id": {"$in": [None, ""]}, "merged_into": {"$exists": False}})
+        out[{"deal": "deals", "company": "accounts", "contact": "contacts"}[obj] + "_without_external_id"] = await db[COLL[obj]].count_documents({"external_id": {"$in": [None, ""]}, "merged_into": {"$exists": False}})
     bad = await db.crm_contacts.find({"deleted": True}, {"_id": 0, "id": 1}).to_list(None)
     out["deals_linked_to_deleted_contacts"] = await db.crm_deals.count_documents({"contact_ids": {"$in": [c["id"] for c in bad]}}) if bad else 0
     open_ph = await db.crm_deals.find({**live, "stage_group": "open", "company_id": {"$in": ph_ids}}, {"_id": 0, "amount": 1}).to_list(None) if ph_ids else []
@@ -1936,10 +1936,10 @@ async def review_links(user: dict = Depends(get_current_admin), kind: Optional[s
     import crm
     db = _db()
     sc = await crm.scope_for(user)
-    q: dict = {"status": "suggested"}
-    if kind:
-        q["kind"] = kind
-    rows = await db.crm_links.find(q, {"_id": 0}).sort("at", -1).to_list(5000)
+    rows: List[dict] = []
+    for k, cap in (("deal_account", 5000), ("deal_contact", 5000), ("account_org", 2000), ("contact_account", 20000)):  # deals first
+        if not kind or kind == k:
+            rows += await db.crm_links.find({"status": "suggested", "kind": k}, {"_id": 0}).sort("at", -1).to_list(cap)
     ph = [c["id"] async for c in db.crm_companies.find({"$or": [{"placeholder": True}, {"created_from": "deal"}], "merged_into": {"$exists": False}},
                                                        {"_id": 0, "id": 1})]
     if (not kind or kind == "deal_account") and ph:
@@ -1951,7 +1951,8 @@ async def review_links(user: dict = Depends(get_current_admin), kind: Optional[s
             g["current"] = r
         else:
             g["suggestions"].append(r)
-    items = list(groups.values())
+    order = {"deal_account": 0, "deal_contact": 1, "account_org": 2, "contact_account": 3}
+    items = sorted(groups.values(), key=lambda g: order.get(g["kind"], 9))
     if sc["scope"] != "all":
         keep = []
         for g in items:

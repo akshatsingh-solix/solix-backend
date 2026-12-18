@@ -75,4 +75,21 @@ Who sees which deals: per role and per person (all / their team / their own), Se
 * **Sol tools (MCP):** read-only `crm_overview`, `crm_deals_search`, `crm_deal_get`, `crm_compare`, `crm_movement`, `crm_lookup`.
 * **Go-live:** readiness checks CRM data is loaded and the sync is healthy.
 
-Code: `crm_model.py` (rules), `crm.py` (API and import), `crm_sync.py` (connection), tests in `tests/test_crm.py`.
+## Accounts, companies and links
+
+* **Company** (`crm_organizations`) groups **accounts** (`crm_companies`, one Digiprise company each: a legal entity or a
+  country). One business in three countries is one company with three accounts, each with its own deals and contacts.
+* **Identity:** every record keeps its MarkHub id. Digiprise IDs are in `crm_external_ids`. Every import, API pull and
+  webhook goes through one resolver: it finds a record by its Digiprise ID, else by exactly one confident match (which it
+  then claims), else adds it. Importing again with an ID column, or switching on the API, never duplicates records.
+* **Links** (`crm_links`) say who linked what: Digiprise, a person ("you") or MarkHub ("auto", with a confidence and its
+  evidence). A person's link always wins and Rebuild links never changes it. A link someone removed is not made again.
+  Anything MarkHub is unsure about waits in **Needs linking** (accept, reject or pick another).
+* Accounts on one domain stay separate when their country or Digiprise ID differs. Names are matched with Unicode-aware
+  keys (Japanese names are kept) and legal forms are stripped only at the end. Free-mail addresses (including regional
+  providers; add more in Settings) never link a person to an account.
+* **Repair links** (Data and sync) fixes records imported before this: dry run first (a report, nothing written), then
+  apply, and undo if needed. Every change it makes is logged in `crm_link_migrations`.
+
+Code: `crm_model.py` (rules), `crm.py` (API and import), `crm_links.py` (identity, links, accounts, companies, repair),
+`crm_sync.py` (connection), tests in `tests/test_crm.py`, `tests/test_crm_linkage.py` and `tests/test_crm_accounts_links.py`.

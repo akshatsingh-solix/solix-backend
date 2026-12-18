@@ -280,3 +280,21 @@ def test_organisation_merge(app):
     assert client.post("/api/admin/crm/organizations/merge", json={"keep_id": a["id"], "merge_ids": [b["id"]]}).status_code == 200
     assert x["organization_id"] == b["id"] and acc(db, "Wingtip Brazil")["organization_id"] == a["id"]
     assert client.get(f"/api/admin/crm/organizations/{b['id']}").status_code == 404
+
+
+def test_a_file_cut_at_the_export_limit_is_flagged(app, monkeypatch):
+    client, db = app
+    import csv
+    import io
+    monkeypatch.setattr(crm, "EXPORT_LIMITS", (2,))
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=["Contact ID", "Name", "Email"])
+    w.writeheader()
+    w.writerows([{"Contact ID": "lim1", "Name": "Lim One", "Email": "one@limit.example"}, {"Contact ID": "lim2", "Name": "Lim Two", "Email": "two@limit.example"}])
+    data = buf.getvalue().encode()
+    up = client.post("/api/admin/crm/uploads", json={"filename": "contacts.csv", "size": len(data)}).json()
+    client.put(f"/api/admin/crm/uploads/{up['id']}", params={"offset": 0}, content=data)
+    job = client.post(f"/api/admin/crm/uploads/{up['id']}/import", json={"object": "contact"}).json()
+    run(crm.run_import(job["id"]))
+    done = one(db, "crm_imports", {"id": job["id"]})
+    assert done["status"] == "done" and "export limit" in done["warning"]
