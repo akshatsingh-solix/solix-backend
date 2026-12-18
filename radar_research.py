@@ -166,7 +166,7 @@ async def _complete(system: str, user: str, providers: Optional[list] = None) ->
         return None, None, None
     text, meta = [], {}
     try:
-        async for ev in llm.stream_completion([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=2200, temperature=0.3, providers=providers):
+        async for ev in llm.stream_completion([{"role": "system", "content": system}, {"role": "user", "content": user}], max_tokens=2200, temperature=0.3, providers=providers, lane="agents"):
             if ev["type"] == "text":
                 text.append(ev["text"])
             elif ev["type"] == "meta":

@@ -10,6 +10,10 @@ from the browser. What the admin controls here:
   at once. A provider whose key is added later starts switched off until the
   admin places it, so nothing answers that wasn't chosen.
 * privacy_mode "private_only": only providers marked private ever see a chat.
+* share_contact_details (off by default): whether a visitor's saved name, email and phone may go into a prompt for a
+  provider not marked private (a free tier may train on it). Off: those providers are told which details are saved,
+  not what they are, and emails, phone numbers and the saved name are masked in the conversation. Company and job
+  title are business context and are always shared.
 * Sol for CRM (the staff Copilot): on or off, and its own privacy mode, private_only unless an admin allows any.
 * behaviour: temperature, answer length, first-token timeout,
   answer cache, knowledge-gap learning, the coding/abuse guard, per-visitor
@@ -43,6 +47,7 @@ class SolConfig(BaseModel):
     enabled: bool = True
     routing: List[Route] = Field(default_factory=list, max_length=20)
     privacy_mode: Literal["any", "private_only"] = "any"
+    share_contact_details: bool = False  # visitor contact details reach non-private providers only when switched on
     # 0.6 is what Sol ran at when its conversations read most naturally (Sep 2026). Lower is steadier but
     # flatter; below about 0.4 replies start to sound templated.
     temperature: float = Field(default=0.6, ge=0, le=1.2)

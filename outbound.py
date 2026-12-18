@@ -311,7 +311,7 @@ async def write_opener(contact: dict, company: Optional[dict]) -> dict:
             try:
                 async for ev in llm.stream_completion([{"role": "system", "content": messaging.OPENER_SYSTEM},
                                                        {"role": "user", "content": messaging.prompt(b) + "\n\nEvidence:\n" + ("\n\n".join(evidence) or "none")}],
-                                                      max_tokens=160, temperature=0.4, providers=providers):
+                                                      max_tokens=160, temperature=0.4, providers=providers, lane="agents"):
                     if ev["type"] == "text":
                         text.append(ev["text"])
                     elif ev["type"] == "meta":
@@ -780,7 +780,7 @@ async def classify(text: str) -> dict:
         out, meta, started = [], {}, time.monotonic()
         try:
             async for ev in llm.stream_completion([{"role": "system", "content": CLASSIFY_SYSTEM}, {"role": "user", "content": tm[:4000]}], max_tokens=180, temperature=0,
-                                                  providers=providers):
+                                                  providers=providers, lane="agents"):
                 if ev["type"] == "text":
                     out.append(ev["text"])
                 elif ev["type"] == "meta":

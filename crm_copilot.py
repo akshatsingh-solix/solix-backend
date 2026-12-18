@@ -132,7 +132,7 @@ async def readiness() -> dict:
 async def _complete_live(messages: list, tools: Optional[list], *, providers: List[llm.Provider], cfg: sol_config.SolConfig) -> dict:
     text, calls, meta = "", [], {}
     async for ev in llm.stream_completion(messages, tools, max_tokens=max(cfg.max_output_tokens, 1400), temperature=0.2, providers=providers,
-                                          first_token_timeout=max(cfg.first_token_timeout, 20), concurrency=sol_config.concurrency(cfg)):
+                                          first_token_timeout=max(cfg.first_token_timeout, 20), concurrency=sol_config.concurrency(cfg), lane="copilot"):
         if ev["type"] == "text":
             text += ev["text"]
         elif ev["type"] == "tool_calls":

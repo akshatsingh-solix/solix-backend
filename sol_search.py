@@ -184,7 +184,8 @@ _bundled: Optional[List[dict]] = None
 _cms_checked: Optional[float] = None  # monotonic time of the last CMS load
 _site_checked: Optional[float] = None  # monotonic time of the last live-site fetch
 _content_gen: Optional[int] = None  # cache.generation("content") the index was built at
-_version = 0  # bumps on every rebuild; the answer cache keys on it
+_version = 0  # bumps on every rebuild (stats)
+_fingerprint = ""  # what the knowledge says, hashed: the answer cache keys on it, so it survives rebuilds and deploys
 _cms_items = 0
 _learned_items = 0
 _built_at: Optional[str] = None
@@ -211,6 +212,20 @@ def index() -> Index:
 
 def version() -> int:
     return _version
+
+
+def knowledge_fingerprint() -> str:
+    """A hash of the knowledge's content (built-in pages before the first build). The same knowledge gives the same
+    value on every rebuild and after a deploy; any added, changed or removed text gives a new one."""
+    return _fingerprint or _fingerprint_of(bundled_chunks())
+
+
+def _fingerprint_of(chunks: List[dict]) -> str:
+    import hashlib
+    h = hashlib.sha1()
+    for part in sorted(f"{c.get('id') or ''}|{c.get('url') or ''}|{hashlib.sha1((c.get('text') or '').encode()).hexdigest()}" for c in chunks):
+        h.update(part.encode())
+    return h.hexdigest()[:16]
 
 
 def invalidate() -> None:
@@ -300,7 +315,7 @@ async def refresh_site(force: bool = False) -> bool:
 
 async def refresh_cms(db, force: bool = False) -> None:
     """Merge live CMS content and learned answers into the index; cheap no-op between refreshes."""
-    global _index, _cms_checked, _content_gen, _version, _cms_items, _learned_items, _built_at, _lock, _rebuild_must_wait
+    global _index, _cms_checked, _content_gen, _version, _fingerprint, _cms_items, _learned_items, _built_at, _lock, _rebuild_must_wait
     import cache
 
     if await refresh_site():
@@ -347,8 +362,10 @@ async def refresh_cms(db, force: bool = False) -> None:
         chunks = [c for c in bundled_chunks() if c["url"] not in urls] + cms + learned + external
         # Tokenising a few thousand chunks takes a moment: off the event loop, so other visitors aren't held up.
         built = await asyncio.get_running_loop().run_in_executor(None, Index, chunks)
+        fingerprint = await asyncio.get_running_loop().run_in_executor(None, _fingerprint_of, chunks)
         _index, _cms_items, _learned_items = built, len(docs), len(learned)
         _version += 1
+        _fingerprint = fingerprint
         _built_at = now
         _rebuild_must_wait = False
         logger.info("Sol knowledge rebuilt: %d chunks (%d site, %d CMS items, %d learned, %d solix.com)", len(chunks), len(bundled_chunks()),

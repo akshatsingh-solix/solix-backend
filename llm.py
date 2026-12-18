@@ -135,12 +135,17 @@ class ProviderError(Exception):
     pass
 
 
-# --- health, per (provider, model): what the admin control screen shows ---
-_stats: Dict[tuple, dict] = {}
+# --- health and rest, per lane and (provider, model) ---
+# Lanes keep Sol's visitor chat apart from the staff Copilot and the background agents (deep dives, openers,
+# reply labels): a long agent prompt that times out or hits a per-minute limit must not rest a model Sol needs, and
+# the control screen shows Sol's own health. A model that is gone or out of its daily allowance rests in every lane.
+LANES = ("sol", "copilot", "agents")
+_stats_by_lane: Dict[str, Dict[tuple, dict]] = {lane: {} for lane in LANES}
+_stats: Dict[tuple, dict] = _stats_by_lane["sol"]
 
 
-def _record(key: tuple, ok: bool, ttft_ms: Optional[float] = None, error: str = "") -> None:
-    s = _stats.setdefault(key, {"ok": 0, "failed": 0, "ttft_ms": None, "last_ok": None, "last_error": None, "last_error_at": None})
+def _record(key: tuple, ok: bool, ttft_ms: Optional[float] = None, error: str = "", lane: str = "sol") -> None:
+    s = _stats_by_lane.get(lane, _stats).setdefault(key, {"ok": 0, "failed": 0, "ttft_ms": None, "last_ok": None, "last_error": None, "last_error_at": None})
     if ok:
         s["ok"] += 1
         s["last_ok"] = time.time()
@@ -185,8 +190,9 @@ def shared_client() -> httpx.AsyncClient:
     return _shared
 
 
-# (provider, model) -> monotonic time until which it is skipped after a rate limit or outage.
-_cooldown: Dict[tuple, float] = {}
+# lane -> (provider, model) -> monotonic time until which it is skipped after a rate limit or outage.
+_cooldown_by_lane: Dict[str, Dict[tuple, float]] = {lane: {} for lane in LANES}
+_cooldown: Dict[tuple, float] = _cooldown_by_lane["sol"]
 COOLDOWN_RATE_LIMIT = 300
 COOLDOWN_ERROR = 20
 COOLDOWN_SLOW = 180        # no first token in time, or an empty reply
@@ -209,12 +215,22 @@ def cooldown_for(msg: str) -> float:
     return COOLDOWN_ERROR
 
 
-def _cool(key: tuple, seconds: float) -> None:
-    _cooldown[key] = time.monotonic() + seconds
+def _cool(key: tuple, seconds: float, lane: str = "sol") -> None:
+    until = time.monotonic() + seconds
+    shared = seconds >= COOLDOWN_DAILY_CAP  # gone, or the day's allowance spent: no lane can use it either
+    for name, table in _cooldown_by_lane.items():
+        if name == lane or shared:
+            table[key] = max(table.get(key, 0), until)
 
 
-def _available(key: tuple) -> bool:
-    return _cooldown.get(key, 0) <= time.monotonic()
+def _available(key: tuple, lane: str = "sol") -> bool:
+    return _cooldown_by_lane.get(lane, _cooldown).get(key, 0) <= time.monotonic()
+
+
+def reset_rest() -> None:
+    """Forget every lane's rest and health (tests)."""
+    for table in (*_cooldown_by_lane.values(), *_stats_by_lane.values()):
+        table.clear()
 
 
 async def _stream_one(client: httpx.AsyncClient, p: Provider, model: str, messages: list, tools: Optional[list], max_tokens: int, temperature: float) -> AsyncIterator[dict]:
@@ -281,7 +297,7 @@ async def _stream_one(client: httpx.AsyncClient, p: Provider, model: str, messag
 
 async def stream_completion(messages: list, tools: Optional[list] = None, max_tokens: int = 900, temperature: float = 0.6, providers: Optional[List[Provider]] = None,
                             client: Optional[httpx.AsyncClient] = None, first_token_timeout: Optional[float] = None,
-                            concurrency: Optional[Dict[str, int]] = None) -> AsyncIterator[dict]:
+                            concurrency: Optional[Dict[str, int]] = None, lane: str = "sol") -> AsyncIterator[dict]:
     """Streams one assistant turn, failing over across providers and models.
 
     Yields {"type": "text", "text"}, {"type": "tool_calls", "calls"} and
@@ -292,7 +308,11 @@ async def stream_completion(messages: list, tools: Optional[list] = None, max_to
     seconds is abandoned for the next one, so a slow free tier never holds a visitor.
     concurrency: {provider: max answers at once}; a provider that is full is passed
     over for the next one (or waited for, when it is the last choice).
+    lane: "sol" (the visitor chat and Sol's admin tests, the default), "copilot" (Sol for CRM) or "agents"
+    (background work): which
+    rest and health table this call reads and writes.
     """
+    lane = lane if lane in _cooldown_by_lane else "sol"
     providers = configured_providers() if providers is None else providers
     if not providers:
         raise ProviderError("No AI provider is configured")
@@ -300,7 +320,7 @@ async def stream_completion(messages: list, tools: Optional[list] = None, max_to
     errors = []
     candidates = [(p, m) for p in providers for m in p.models]
     # If everything is cooling down, try anyway rather than refuse.
-    ready = [c for c in candidates if _available((c[0].name, c[1]))] or candidates
+    ready = [c for c in candidates if _available((c[0].name, c[1]), lane)] or candidates
     for n, (p, model) in enumerate(ready):
         last = n == len(ready) - 1
         slot = _slot(p.name, (concurrency or {}).get(p.name))
@@ -326,7 +346,7 @@ async def stream_completion(messages: list, tools: Optional[list] = None, max_to
                         raise ProviderError(f"no answer within {first_token_timeout:g}s")
                     if not started:
                         started = True
-                        _record((p.name, model), True, (time.monotonic() - t0) * 1000)
+                        _record((p.name, model), True, (time.monotonic() - t0) * 1000, lane=lane)
                     yield event
             finally:
                 if slot is not None:
@@ -340,10 +360,10 @@ async def stream_completion(messages: list, tools: Optional[list] = None, max_to
             msg = str(e) or e.__class__.__name__
             if started:
                 # Text already reached the visitor; switching models mid-answer would garble it.
-                _record((p.name, model), False, error=f"mid-stream: {msg}")
+                _record((p.name, model), False, error=f"mid-stream: {msg}", lane=lane)
                 raise ProviderError(f"{p.name}/{model} failed mid-stream: {msg}")
-            _record((p.name, model), False, error=msg)
-            _cool((p.name, model), cooldown_for(msg))
+            _record((p.name, model), False, error=msg, lane=lane)
+            _cool((p.name, model), cooldown_for(msg), lane)
             errors.append(f"{p.name}/{model}: {msg}")
             logger.warning("Sol provider %s/%s unavailable, trying next: %s", p.name, model, msg[:200])
     raise ProviderError("; ".join(errors) or "No provider answered")

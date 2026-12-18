@@ -158,6 +158,14 @@ def _daily_limited(ip: str, limit: int) -> bool:
     return n > limit
 
 
+def eval_run(request: Request) -> bool:
+    """The live eval (evals/sol_eval.py) with the server's SOL_EVAL_KEY: let past the per-address limits."""
+    import hmac
+    key = (os.environ.get("SOL_EVAL_KEY") or "").strip()
+    given = request.headers.get("x-sol-eval-key") or ""
+    return bool(key) and len(key) >= 16 and hmac.compare_digest(given.encode(), key.encode())
+
+
 def _rate_limited(kind: str, key: str) -> bool:
     limit, window = LIMITS[kind]
     q, now = _hits[(kind, key)], time.monotonic()
@@ -442,6 +450,46 @@ async def clear_chat_history(session_id: str, request: Request):
     return None
 
 
+# Sol's model use reaches llm_calls (the watchdog's model-shutdown check reads it), sampled to one row per model per
+# outcome per hour so a busy chat doesn't fill the database.
+SOL_LOG_EVERY = 3600
+_sol_logged: dict = {}
+
+
+async def _log_sol_call(meta: dict, routed: list, *, ok: bool, started: float) -> None:
+    import llm_log
+    provider = meta.get("provider") or (routed[0].name if routed else None)
+    model = meta.get("model") or (routed[0].models[0] if routed and routed[0].models else None)
+    key, now = (provider, model, ok), time.monotonic()
+    if now - _sol_logged.get(key, -SOL_LOG_EVERY) < SOL_LOG_EVERY:
+        return
+    _sol_logged[key] = now
+    from knowledge import PROMPT_VERSION
+    await llm_log.record("sol", prompt_version=f"sol@{PROMPT_VERSION}", provider=provider, model=model, ok=ok,
+                         ms=round((time.monotonic() - started) * 1000), outcome="sampled: one row per model per hour")
+
+
+def shares_contact_details(cfg, routed: list) -> bool:
+    """True when contact details may go into this turn's prompt: sharing is switched on, or every provider that
+    may answer is marked private."""
+    if getattr(cfg, "share_contact_details", False):
+        return True
+    routes = {r.provider: r for r in cfg.routing}
+    return bool(routed) and all(sol_config.is_private(p.name, routes.get(p.name)) for p in routed)
+
+
+def mask_contact(text: str, known: Optional[dict] = None) -> str:
+    """Emails, phone numbers and the visitor's saved name out of text bound for a provider that may keep it (they are
+    already saved). Company and job title are business context, not personal data, and stay."""
+    text = chat_leads.EMAIL_RX.sub("[email]", text or "")
+    # Nine digits or more: a phone number, not a year range or a version.
+    text = chat_leads.PHONE_RX.sub(lambda m: " [phone]" if sum(c.isdigit() for c in m.group(0)) >= 9 else m.group(0), text)
+    name = str((known or {}).get("name") or "").strip()
+    if len(name) >= 3:
+        text = re.sub(r"\b" + re.escape(name) + r"\b", "[name]", text, flags=re.I)
+    return text
+
+
 def _stream_text(text: str, size: int = 28):
     """A ready answer (cache or guard) sent in small pieces, so the widget renders it like a live one."""
     for i in range(0, len(text), size):
@@ -452,10 +500,11 @@ def _stream_text(text: str, size: int = 28):
 async def chat_stream(req: ChatRequest, request: Request):
     received = time.monotonic()  # prep_ms: how long a visitor waits before any model is asked (the widget times out)
     ip = _client_ip(request)
-    if _rate_limited("session", req.session_id) or _rate_limited("ip", ip):
+    evaluating = eval_run(request)
+    if _rate_limited("session", req.session_id) or (not evaluating and _rate_limited("ip", ip)):
         raise HTTPException(status_code=429, detail="Too many messages. Please wait a moment.")
     cfg = await sol_config.load()
-    if _daily_limited(ip, cfg.daily_ip_limit):
+    if not evaluating and _daily_limited(ip, cfg.daily_ip_limit):
         raise HTTPException(status_code=429, detail="You've reached today's chat limit. Please contact us at /contact and a Solix expert will help.")
     # Staff testing Sol (internal network, a browser marked internal, or an internal email shared earlier).
     internal = await internal_traffic.check_session(req.session_id, ip=ip, visitor_id=req.visitor_id)
@@ -544,9 +593,20 @@ async def chat_stream(req: ChatRequest, request: Request):
         picked = await tr.REGISTRY.visible(sol_ctx)
     tools = [t.openai_schema() for t in picked]
     visitor = f"The visitor is on page {req.page}" + (f' ("{req.page_title}")' if req.page_title else "") + "." if req.page else "Page unknown."
-    known = ", ".join(f"{k.replace('_', ' ')}: {contact[k]}" for k in chat_leads.CONTACT_FIELDS if contact.get(k))
-    known_line = (f"Visitor details already saved: {known}. Don't ask for these again; use their name naturally."
-                  if known else "No contact details saved yet.")
+    # Privacy by default: a visitor's contact details only reach a model when every provider that may answer is
+    # marked private, or an admin switched sharing on (sol_config.share_contact_details).
+    share_pii = shares_contact_details(cfg, routed)
+    if share_pii:
+        known = ", ".join(f"{k.replace('_', ' ')}: {contact[k]}" for k in chat_leads.CONTACT_FIELDS if contact.get(k))
+        known_line = (f"Visitor details already saved: {known}. Don't ask for these again; use their name naturally."
+                      if known else "No contact details saved yet.")
+    else:
+        business = ", ".join(f"{k.replace('_', ' ')}: {contact[k]}" for k in chat_leads.CONTACT_FIELDS if contact.get(k) and k in ("company", "job_title"))
+        personal_saved = ", ".join(k for k in chat_leads.CONTACT_FIELDS if contact.get(k) and k not in ("company", "job_title"))
+        parts = [p for p in (business, f"(withheld from you for privacy): {personal_saved}" if personal_saved else "") if p]
+        known_line = (f"Visitor details already saved: {'; '.join(parts)}. Don't ask for these again."
+                      if parts else "No contact details saved yet.")
+        history = [{**m, "content": mask_contact(m["content"], contact)} for m in history]
     about = sol_learning.describe_profile(profile)
     # A discovery hint on every turn made Sol interrogate visitors. Offer it only once there's been some back and
     # forth, and never right after Sol already asked something: a person doesn't answer with a question each time.
@@ -567,7 +627,7 @@ async def chat_stream(req: ChatRequest, request: Request):
     # One leading system message: some providers reject system turns mid-conversation.
     system = f"{CONCIERGE_SYSTEM_PROMPT}\n\n## This turn\n{turn_system}"
     history = _fit_history(history, INPUT_TOKEN_BUDGET - _tokens(system) - _tokens(json.dumps(tools)) - _tokens(req.message))
-    messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": req.message}]
+    messages = [{"role": "system", "content": system}, *history, {"role": "user", "content": req.message if share_pii else mask_contact(req.message, contact)}]
     limits = sol_config.concurrency(cfg)
 
     async def generate():
@@ -622,17 +682,21 @@ async def chat_stream(req: ChatRequest, request: Request):
                 if rest:
                     full += rest
                     yield sse({"delta": rest})
-            except ProviderError as e:
-                logger.error("Sol could not answer: %s", e)
-                yield sse({"error": "The concierge is temporarily unavailable. Please try again."})
-                return
-            except Exception:
-                logger.exception("chat stream failed")
-                yield sse({"error": "The concierge is temporarily unavailable. Please try again."})
+            except Exception as e:  # noqa: BLE001 - a provider failure, or anything else mid-answer
+                if isinstance(e, ProviderError):
+                    logger.error("Sol could not answer: %s", e)
+                else:
+                    logger.exception("chat stream failed")
+                await _log_sol_call(meta, routed, ok=False, started=started)
+                if full:  # part of an answer reached the visitor: keep it in the transcript, marked unfinished
+                    await save_message(req.session_id, "assistant", full, tools=tools_used or None, incomplete=True,
+                                       latency_ms=round((time.monotonic() - started) * 1000), top_score=top_score, **meta)
+                yield sse({"error": "The concierge is temporarily unavailable. Please try again.", **({"incomplete": True} if full else {})})
                 return
             sources = _sources(req.message)
             if sources:
                 yield sse({"event": "sources", "sources": sources})
+            await _log_sol_call(meta, routed, ok=bool(full), started=started)
             if full:
                 await save_message(req.session_id, "assistant", full, tools=tools_used or None, guard=guard.events or None,
                                    latency_ms=round((time.monotonic() - started) * 1000), prep_ms=round((started - received) * 1000),

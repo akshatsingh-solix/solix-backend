@@ -105,7 +105,7 @@ async def judge(result: dict, prospect_evidence: List[str], solix_evidence: List
         try:
             async for e in llm.stream_completion([{"role": "system", "content": "You check one sentence from a sales email against evidence. Reply JSON only: "
                                                    '{"verdict": "supported" | "partial" | "unsupported", "why": "..."}. Supported means every fact in the sentence is stated in the evidence.'},
-                                                  {"role": "user", "content": f"Evidence:\n{ev}\n\nSentence: {row['claim']}"}], max_tokens=120, temperature=0, providers=providers):
+                                                  {"role": "user", "content": f"Evidence:\n{ev}\n\nSentence: {row['claim']}"}], max_tokens=120, temperature=0, providers=providers, lane="agents"):
                 if e["type"] == "text":
                     out.append(e["text"])
             raw = "".join(out)
