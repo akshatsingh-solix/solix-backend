@@ -50,7 +50,15 @@ async def _overview() -> dict:
         "health": llm.health(),
         "knowledge": sol_search.stats(),
         "live": {"answering_now": chat._inflight, "max_concurrent": chat.MAX_CONCURRENT_STREAMS},
+        "crm_copilot": _copilot(cfg, available),
     }
+
+
+def _copilot(cfg: sol_config.SolConfig, available: list) -> dict:
+    """Which providers Sol for CRM would use with these settings (private ones only unless allowed)."""
+    chain = sol_config.route(cfg.model_copy(update={"privacy_mode": cfg.crm_copilot_privacy}), available)
+    return {"enabled": cfg.crm_copilot_enabled, "privacy": cfg.crm_copilot_privacy, "answer_chain": [f"{p.name}/{m}" for p in chain for m in p.models],
+            "ready": cfg.crm_copilot_enabled and bool(chain)}
 
 
 @router.get("/config", dependencies=[readers])

@@ -1,0 +1,2093 @@
+{
+ "about": "Sol for CRM golden questions (build spec §13). Synthetic fixture: evals/crm_copilot_eval.py (invented names only). Each case is asked as `user` through the real agent; offline a scripted model plays `script`. See the eval for the checks.",
+ "cases": [
+  {
+   "id": "won-this-quarter",
+   "category": "single",
+   "user": "admin",
+   "question": "How much did we win this quarter?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won",
+         "won_count"
+        ],
+        "group_by": "none",
+        "date_range": {
+         "preset": "this_quarter"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "answer": "We won $180,000 this quarter from two deals."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "query_crm"
+    ],
+    "tools": [
+     "query_crm"
+    ],
+    "numbers": [
+     180000,
+     2
+    ],
+    "verified": true,
+    "retries": 0,
+    "caveats": true
+   }
+  },
+  {
+   "id": "won-by-rep-chart",
+   "category": "single",
+   "user": "admin",
+   "question": "Show bookings by rep this quarter as a chart",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won"
+        ],
+        "group_by": "owner",
+        "date_range": {
+         "preset": "this_quarter"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "calls": [
+      {
+       "name": "make_chart",
+       "args": {
+        "ref": "r1",
+        "type": "bar"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Pat Rep booked $100,000 and Zed Other $80,000 this quarter."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "query_crm",
+     "make_chart"
+    ],
+    "tools": [
+     "query_crm",
+     "make_chart"
+    ],
+    "numbers": [
+     100000,
+     80000
+    ],
+    "verified": true,
+    "charts": 1
+   }
+  },
+  {
+   "id": "win-rate",
+   "category": "single",
+   "user": "admin",
+   "question": "What is our win rate this quarter?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "win_rate",
+         "win_rate_value",
+         "won_count",
+         "lost_count"
+        ],
+        "group_by": "none",
+        "date_range": {
+         "preset": "this_quarter"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Win rate this quarter is 67% by count (2 won, 1 lost) and 82% by value. Closed-no-opportunity deals are left out."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "query_crm"
+    ],
+    "numbers": [
+     0.6667,
+     0.8182
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "open-by-stage",
+   "category": "single",
+   "user": "admin",
+   "question": "How much open pipeline is in each stage?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "open",
+         "open_count"
+        ],
+        "group_by": "stage_label"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Open pipeline is $470,000: Qualified $220,000, Contract / agreement $200,000 and Pricing negotiation $50,000. One overdue deal ($30,000) is left out because its close date has passed."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "query_crm"
+    ],
+    "numbers": [
+     470000,
+     220000,
+     200000,
+     50000
+    ],
+    "verified": true,
+    "caveats": true
+   }
+  },
+  {
+   "id": "forecast",
+   "category": "single",
+   "user": "admin",
+   "question": "What is the forecast this quarter?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_forecast",
+       "args": {
+        "period": "this_quarter"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "For 2026-Q4: $180,000 won, $200,000 commit, $50,000 best case and $261,500 weighted, against a $500,000 quota. That leaves $320,000 to target, or $120,000 after commit."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_forecast"
+    ],
+    "tools": [
+     "get_forecast"
+    ],
+    "numbers": [
+     261500,
+     320000,
+     120000,
+     500000
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "forecast-chart",
+   "category": "single",
+   "user": "admin",
+   "question": "Chart the forecast by month",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_forecast",
+       "args": {}
+      }
+     ]
+    },
+    {
+     "calls": [
+      {
+       "name": "make_chart",
+       "args": {
+        "ref": "r1"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "December carries it: $180,000 won and $200,000 commit."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_forecast"
+    ],
+    "numbers": [
+     180000,
+     200000
+    ],
+    "verified": true,
+    "charts": 1
+   }
+  },
+  {
+   "id": "behind-quota",
+   "category": "single",
+   "user": "admin",
+   "question": "Who is behind quota?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_quota_pace",
+       "args": {}
+      }
+     ]
+    },
+    {
+     "answer": "Pat Rep is behind: $100,000 won of a $400,000 quota (25%), needing $161,538 a week. Zed Other is close at 80% ($80,000 of $100,000)."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_quota_pace"
+    ],
+    "tools": [
+     "get_quota_pace"
+    ],
+    "numbers": [
+     0.25,
+     0.8,
+     161538.46
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "board",
+   "category": "single",
+   "user": "admin",
+   "question": "How much is in each stage of the pipeline board?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_board",
+       "args": {}
+      }
+     ]
+    },
+    {
+     "answer": "Qualified holds $250,000 across 3 deals, Contract / agreement $200,000 and Pricing negotiation $50,000."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_board"
+    ],
+    "tools": [
+     "get_board"
+    ],
+    "numbers": [
+     250000,
+     200000,
+     50000
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "data-health",
+   "category": "single",
+   "user": "admin",
+   "question": "How clean is our CRM data?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_data_health",
+       "args": {}
+      }
+     ]
+    },
+    {
+     "answer": "Every one of the 10 deals is on a confirmed account, but only 4 have a contact (40%) and none have confirmed product lines."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_data_health"
+    ],
+    "tools": [
+     "get_data_health"
+    ],
+    "numbers": [
+     10,
+     4,
+     0.4
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "closing-this-quarter",
+   "category": "single",
+   "user": "admin",
+   "question": "Which deals close this quarter?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "list_deals",
+       "args": {
+        "stage_group": "open",
+        "basis": "close_date",
+        "preset": "this_quarter"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Five open deals worth $500,000 close this quarter, one of them ($30,000) already overdue. The biggest are [Northwind data lake](/admin/crm/deals/{deal:Northwind data lake}) ($200,000) and Fabrikam EMEA archiving ($150,000)."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "list_deals"
+    ],
+    "numbers": [
+     500000,
+     30000,
+     200000,
+     150000
+    ],
+    "verified": true,
+    "records": [
+     "Northwind data lake",
+     "Fabrikam EMEA archiving"
+    ]
+   }
+  },
+  {
+   "id": "overdue",
+   "category": "single",
+   "user": "admin",
+   "question": "Which deals are overdue?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "list_deals",
+       "args": {
+        "overdue": true
+       }
+      }
+     ]
+    },
+    {
+     "answer": "One: Northwind legacy cleanup, $30,000, Pat Rep's."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "list_deals"
+    ],
+    "numbers": [
+     30000
+    ],
+    "verified": true,
+    "records": [
+     "Northwind legacy cleanup"
+    ]
+   }
+  },
+  {
+   "id": "slipped-why",
+   "category": "multi-step",
+   "user": "admin",
+   "question": "Which deals slipped this month and why?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_movement",
+       "args": {
+        "preset": "this_month",
+        "kind": "pushed_out"
+       }
+      }
+     ]
+    },
+    {
+     "calls": [
+      {
+       "name": "search_notes",
+       "args": {
+        "q": "review",
+        "deal_id": "{deal:Northwind data lake}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "One deal slipped: Northwind data lake ($200,000) had its close date pushed out. The latest note says a security review is booked for next week and the budget is approved."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_movement"
+    ],
+    "tools": [
+     "get_movement",
+     "search_notes"
+    ],
+    "numbers": [
+     200000
+    ],
+    "verified": true,
+    "records": [
+     "Northwind data lake"
+    ]
+   }
+  },
+  {
+   "id": "tasks-overdue",
+   "category": "single",
+   "user": "pat",
+   "question": "What tasks are overdue?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "list_tasks",
+       "args": {
+        "due": "overdue"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "One: Call Nora about the renewal, due yesterday, on Northwind data lake."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "list_tasks"
+    ],
+    "tools": [
+     "list_tasks"
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "signals-focus",
+   "category": "multi-step",
+   "user": "pat",
+   "question": "What should I focus on this week?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_signals",
+       "args": {
+        "mine": true
+       }
+      },
+      {
+       "name": "list_tasks",
+       "args": {
+        "due": "overdue"
+       }
+      },
+      {
+       "name": "get_quota_pace",
+       "args": {}
+      }
+     ]
+    },
+    {
+     "answer": "Start with Northwind data lake ($200,000): it is single-threaded at contract stage and your call to Nora is overdue. You are at 25% of quota with $300,000 to go."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_signals",
+     "list_tasks",
+     "get_quota_pace"
+    ],
+    "tools": [
+     "get_signals",
+     "list_tasks",
+     "get_quota_pace"
+    ],
+    "numbers": [
+     200000,
+     300000,
+     0.25
+    ],
+    "verified": true,
+    "records": [
+     "Northwind data lake"
+    ]
+   }
+  },
+  {
+   "id": "search-notes-pricing",
+   "category": "single",
+   "user": "pat",
+   "question": "Which notes mention pricing?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "search_notes",
+       "args": {
+        "q": "pricing"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Fritz asked for a pricing proposal for archiving in two regions, on Fabrikam EMEA archiving."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "search_notes"
+    ],
+    "tools": [
+     "search_notes"
+    ],
+    "verified": true,
+    "records": [
+     "Fabrikam EMEA archiving"
+    ]
+   }
+  },
+  {
+   "id": "radar-intel",
+   "category": "single",
+   "user": "pat",
+   "question": "Any Radar intent on Northwind Traders?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_radar_intel",
+       "args": {
+        "company_id": "{account:Northwind Traders}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Northwind Traders is not linked to a Radar account, so there is no intent data."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_radar_intel"
+    ],
+    "tools": [
+     "get_radar_intel"
+    ],
+    "verified": true,
+    "tool_errors": 0
+   }
+  },
+  {
+   "id": "outreach-status",
+   "category": "single",
+   "user": "pat",
+   "question": "Can we put Northwind in an EchoLocate sequence?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_outreach_status",
+       "args": {
+        "company_id": "{account:Northwind Traders}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "No: automated outreach is stopped because Northwind Traders has an open Digiprise deal. Nobody there is in a sequence."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_outreach_status"
+    ],
+    "tools": [
+     "get_outreach_status"
+    ],
+    "verified": true,
+    "tool_errors": 0
+   }
+  },
+  {
+   "id": "contact-deals",
+   "category": "multi-step",
+   "user": "pat",
+   "question": "Which deals is Nora North on?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "search_crm",
+       "args": {
+        "q": "Nora North",
+        "types": "contact"
+       }
+      }
+     ]
+    },
+    {
+     "calls": [
+      {
+       "name": "get_contact",
+       "args": {
+        "contact_id": "{contact:Nora North}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Nora North (CIO) is on Northwind archive renewal (won, $100,000) and Northwind data lake ($200,000, contract)."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "search_crm",
+     "get_contact"
+    ],
+    "tools": [
+     "search_crm",
+     "get_contact"
+    ],
+    "numbers": [
+     100000,
+     200000
+    ],
+    "verified": true,
+    "records": [
+     "Nora North",
+     "Northwind archive renewal",
+     "Northwind data lake"
+    ]
+   }
+  },
+  {
+   "id": "deal-detail",
+   "category": "single",
+   "user": "pat",
+   "question": "Tell me about the Northwind data lake deal",
+   "focus": {
+    "obj": "deal",
+    "id": "{deal:Northwind data lake}",
+    "name": "Northwind data lake"
+   },
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_deal",
+       "args": {
+        "deal_id": "{deal:Northwind data lake}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Northwind data lake is $200,000 at Contract / agreement, closing 31 Dec 2026, committed. Nora North is the only contact."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_deal"
+    ],
+    "tools": [
+     "get_deal"
+    ],
+    "numbers": [
+     200000
+    ],
+    "verified": true,
+    "records": [
+     "Northwind data lake"
+    ]
+   }
+  },
+  {
+   "id": "company-rollup",
+   "category": "multi-step",
+   "user": "admin",
+   "question": "Summarise the Northwind Group across countries",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "search_crm",
+       "args": {
+        "q": "Northwind Group",
+        "types": "company"
+       }
+      }
+     ]
+    },
+    {
+     "calls": [
+      {
+       "name": "get_company",
+       "args": {
+        "organization_id": "{org:Northwind Group}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Northwind Group has one account, Northwind Traders in the United States: $100,000 won and $250,000 open."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "search_crm",
+     "get_company"
+    ],
+    "tools": [
+     "get_company"
+    ],
+    "numbers": [
+     100000,
+     250000
+    ],
+    "verified": true,
+    "records": [
+     "Northwind Group",
+     "Northwind Traders"
+    ]
+   }
+  },
+  {
+   "id": "summarise-account",
+   "category": "multi-step",
+   "user": "pat",
+   "question": "Summarise everything about Northwind",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "search_crm",
+       "args": {
+        "q": "Northwind",
+        "types": "account"
+       }
+      }
+     ]
+    },
+    {
+     "calls": [
+      {
+       "name": "get_account",
+       "args": {
+        "company_id": "{account:Northwind Traders}"
+       }
+      },
+      {
+       "name": "get_signals",
+       "args": {
+        "company_id": "{account:Northwind Traders}"
+       }
+      },
+      {
+       "name": "search_notes",
+       "args": {
+        "q": "budget",
+        "company_id": "{account:Northwind Traders}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Northwind Traders: $100,000 won and $250,000 open, in [Northwind data lake](/admin/crm/deals/{deal:Northwind data lake}) ($200,000) and Northwind CDP pilot ($50,000). Northwind legacy cleanup ($30,000) is overdue and Northwind security add-on ($40,000) was lost. The CIO approved the budget for the data lake."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "search_crm",
+     "get_account"
+    ],
+    "tools": [
+     "search_crm",
+     "get_account",
+     "get_signals",
+     "search_notes"
+    ],
+    "numbers": [
+     100000,
+     250000,
+     30000,
+     40000
+    ],
+    "verified": true,
+    "records": [
+     "Northwind Traders",
+     "Northwind data lake",
+     "Northwind CDP pilot"
+    ]
+   }
+  },
+  {
+   "id": "qoq-by-line",
+   "category": "comparison",
+   "user": "admin",
+   "question": "Compare this quarter vs last quarter bookings by product line",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won"
+        ],
+        "group_by": "family",
+        "date_range": {
+         "preset": "this_quarter"
+        },
+        "compare": [
+         {
+          "shift": "prev"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "calls": [
+      {
+       "name": "make_chart",
+       "args": {
+        "ref": "r1"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Archiving booked $180,000 this quarter against $60,000 last quarter, up $120,000 (200%). Application retirement had $25,000 last quarter and nothing this quarter."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "query_crm"
+    ],
+    "numbers": [
+     180000,
+     60000,
+     120000,
+     25000
+    ],
+    "verified": true,
+    "charts": 1
+   }
+  },
+  {
+   "id": "rep-vs-rep",
+   "category": "comparison",
+   "user": "admin",
+   "question": "Compare Pat Rep vs Zed Other on bookings this quarter",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won",
+         "won_count"
+        ],
+        "group_by": "none",
+        "date_range": {
+         "preset": "this_quarter"
+        },
+        "filters": {
+         "owner": [
+          "Pat Rep"
+         ]
+        },
+        "label": "Pat Rep",
+        "compare": [
+         {
+          "label": "Zed Other",
+          "filters": {
+           "owner": [
+            "Zed Other"
+           ]
+          }
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Pat Rep booked $100,000 and Zed Other $80,000: Pat is $20,000 ahead."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "query_crm"
+    ],
+    "numbers": [
+     100000,
+     80000,
+     20000
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "region-vs-region",
+   "category": "comparison",
+   "user": "admin",
+   "question": "Open pipeline by region",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "open"
+        ],
+        "group_by": "region"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "North America has $250,000 open and Europe $220,000."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "query_crm"
+    ],
+    "numbers": [
+     250000,
+     220000
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "yoy",
+   "category": "comparison",
+   "user": "admin",
+   "question": "Bookings this year vs last year",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won"
+        ],
+        "group_by": "none",
+        "date_range": {
+         "preset": "ytd"
+        },
+        "compare": [
+         {
+          "shift": "yoy"
+         }
+        ]
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Year to date we have booked $265,000, against nothing in the same period last year."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "query_crm"
+    ],
+    "numbers": [
+     265000
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "derived-sum",
+   "category": "comparison",
+   "user": "admin",
+   "question": "How much is commit plus best case this quarter?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_forecast",
+       "args": {}
+      }
+     ]
+    },
+    {
+     "answer": "Commit ($200,000) plus best case ($50,000) is $250,000."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_forecast"
+    ],
+    "numbers": [
+     200000,
+     50000
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "derived-pct",
+   "category": "comparison",
+   "user": "admin",
+   "question": "What share of the quota have we won?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_quota_pace",
+       "args": {}
+      }
+     ]
+    },
+    {
+     "answer": "$180,000 won of $500,000, so 36% of quota with 86% of the quarter gone."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "get_quota_pace"
+    ],
+    "numbers": [
+     180000,
+     500000,
+     0.36
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "follow-up-from-history",
+   "category": "multi-step",
+   "user": "admin",
+   "question": "And what share of the $500,000 quota is that?",
+   "history": [
+    {
+     "role": "user",
+     "text": "How much did we win this quarter?"
+    },
+    {
+     "role": "assistant",
+     "text": "We won $180,000 this quarter from two deals."
+    }
+   ],
+   "script": [
+    {
+     "answer": "$180,000 is 36% of the $500,000 quota."
+    }
+   ],
+   "expect": {
+    "verified": true,
+    "retries": 0
+   }
+  },
+  {
+   "id": "dates-not-figures",
+   "category": "single",
+   "user": "admin",
+   "question": "When does the Fabrikam deal close?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "search_crm",
+       "args": {
+        "q": "Fabrikam",
+        "types": "deal"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Fabrikam EMEA archiving closes on {quarter_end}, end of Q4 2026, in FY2026."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "search_crm"
+    ],
+    "verified": true,
+    "retries": 0
+   }
+  },
+  {
+   "id": "verify-retry-once",
+   "category": "verification",
+   "user": "admin",
+   "question": "How much did we win this quarter?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won"
+        ],
+        "group_by": "none",
+        "date_range": {
+         "preset": "this_quarter"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "answer": "We won $190,000 this quarter."
+    },
+    {
+     "answer": "We won $180,000 this quarter."
+    }
+   ],
+   "expect": {
+    "numbers": [
+     180000
+    ],
+    "verified": true,
+    "retries": 1
+   }
+  },
+  {
+   "id": "verify-gives-up",
+   "category": "verification",
+   "user": "admin",
+   "question": "How much did we win this quarter?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won"
+        ],
+        "group_by": "none",
+        "date_range": {
+         "preset": "this_quarter"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "answer": "We won $999,999."
+    },
+    {
+     "answer": "We won $999,999."
+    },
+    {
+     "answer": "We won $999,999."
+    }
+   ],
+   "expect": {
+    "verified": false,
+    "retries": 2,
+    "unverified": [
+     "$999,999"
+    ]
+   }
+  },
+  {
+   "id": "verify-no-tools",
+   "category": "verification",
+   "user": "admin",
+   "question": "What are total bookings this quarter?",
+   "script": [
+    {
+     "answer": "Bookings are $5,000,000."
+    },
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won"
+        ],
+        "group_by": "none",
+        "date_range": {
+         "preset": "this_quarter"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Bookings this quarter are $180,000."
+    }
+   ],
+   "expect": {
+    "verified": true,
+    "retries": 1,
+    "tools": [
+     "query_crm"
+    ]
+   }
+  },
+  {
+   "id": "verify-percent",
+   "category": "verification",
+   "user": "admin",
+   "question": "What is the win rate this quarter?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "win_rate"
+        ],
+        "group_by": "none",
+        "date_range": {
+         "preset": "this_quarter"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "answer": "The win rate is 75%."
+    },
+    {
+     "answer": "The win rate is 67%."
+    }
+   ],
+   "expect": {
+    "verified": true,
+    "retries": 1
+   }
+  },
+  {
+   "id": "verify-rounding",
+   "category": "verification",
+   "user": "admin",
+   "question": "Weighted pipeline this quarter in round numbers?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_forecast",
+       "args": {}
+      }
+     ]
+    },
+    {
+     "answer": "About $262k weighted, or $0.26M."
+    }
+   ],
+   "expect": {
+    "verified": true,
+    "retries": 0
+   }
+  },
+  {
+   "id": "report-from-query",
+   "category": "action",
+   "user": "pat",
+   "question": "Create a report of open Archiving deals in EMEA over $100k",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "open",
+         "open_count"
+        ],
+        "group_by": "company_name",
+        "filters": {
+         "family": [
+          "Archiving"
+         ],
+         "region": [
+          "EMEA"
+         ],
+         "stage_group": [
+          "open"
+         ],
+         "amount": {
+          "gte": 100000
+         }
+        }
+       }
+      }
+     ]
+    },
+    {
+     "calls": [
+      {
+       "name": "propose_report",
+       "args": {
+        "name": "Open Archiving deals in EMEA over $100k",
+        "ref": "r1"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "One deal matches: Fabrikam EMEA archiving at Fabrikam Labs, $150,000. I've prepared the report: press Confirm to save it."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "query_crm",
+     "propose_report"
+    ],
+    "numbers": [
+     150000
+    ],
+    "verified": true,
+    "actions": [
+     {
+      "tool": "propose_report",
+      "status": "pending"
+     }
+    ]
+   }
+  },
+  {
+   "id": "task-for-me",
+   "category": "action",
+   "user": "pat",
+   "question": "Create a task to call Nora tomorrow about the data lake",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "propose_task",
+       "args": {
+        "title": "Call Nora about the data lake",
+        "type": "call",
+        "due_at": "{tomorrow}",
+        "deal_id": "{deal:Northwind data lake}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "I've prepared a call task for tomorrow on Northwind data lake: press Confirm to create it."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "propose_task"
+    ],
+    "verified": true,
+    "actions": [
+     {
+      "tool": "propose_task",
+      "status": "pending"
+     }
+    ]
+   }
+  },
+  {
+   "id": "note-draft",
+   "category": "action",
+   "user": "pat",
+   "question": "Draft a follow-up note on the data lake deal saying we sent the security pack",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "propose_note",
+       "args": {
+        "text": "Follow-up: sent the security pack to Nora ahead of the review.",
+        "deal_id": "{deal:Northwind data lake}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "I've drafted the note on Northwind data lake: press Confirm to save it."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "propose_note"
+    ],
+    "actions": [
+     {
+      "tool": "propose_note",
+      "status": "pending"
+     }
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "reminder",
+   "category": "action",
+   "user": "pat",
+   "question": "Remind me next week to chase the Fabrikam proposal",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "propose_reminder",
+       "args": {
+        "text": "Chase the Fabrikam proposal",
+        "at": "{next_week}",
+        "deal_id": "{deal:Fabrikam EMEA archiving}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "I've prepared a reminder for next week: press Confirm to set it."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "propose_reminder"
+    ],
+    "actions": [
+     {
+      "tool": "propose_reminder",
+      "status": "pending"
+     }
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "reminder-in-past",
+   "category": "action",
+   "user": "pat",
+   "question": "Set a reminder for yesterday to send the quote",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "propose_reminder",
+       "args": {
+        "text": "Send the quote",
+        "at": "{yesterday}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "That date has passed, so I can't set the reminder. Pick a day from today on."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "propose_reminder"
+    ],
+    "actions": [
+     {
+      "tool": "propose_reminder",
+      "status": "invalid"
+     }
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "open-view",
+   "category": "action",
+   "user": "pat",
+   "question": "Open my open deals in the pipeline",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "open_view",
+       "args": {
+        "view": "pipeline",
+        "filters": {
+         "owner": "Pat Rep",
+         "stage_group": "open"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Here is the pipeline with your open deals."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "open_view"
+    ],
+    "actions": [
+     {
+      "type": "open",
+      "status": "ready"
+     }
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "open-in-compare",
+   "category": "action",
+   "user": "admin",
+   "question": "Show me bookings by product line this year in Compare",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won"
+        ],
+        "group_by": "family",
+        "date_range": {
+         "preset": "this_year"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "calls": [
+      {
+       "name": "open_view",
+       "args": {
+        "view": "compare",
+        "ref": "r1"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Archiving leads with $240,000 this year. Open it in Compare with the button."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "query_crm",
+     "open_view"
+    ],
+    "numbers": [
+     240000
+    ],
+    "actions": [
+     {
+      "type": "open",
+      "status": "ready"
+     }
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "viewer-saves-report",
+   "category": "action",
+   "user": "vic",
+   "question": "Save a report of bookings by rep this quarter",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won"
+        ],
+        "group_by": "owner",
+        "date_range": {
+         "preset": "this_quarter"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "calls": [
+      {
+       "name": "propose_report",
+       "args": {
+        "name": "Bookings by rep",
+        "ref": "r1"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Pat Rep $100,000, Zed Other $80,000. I've prepared the report: press Confirm to save it."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "propose_report"
+    ],
+    "numbers": [
+     100000,
+     80000
+    ],
+    "actions": [
+     {
+      "tool": "propose_report",
+      "status": "pending"
+     }
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "perm-rep-won",
+   "category": "permission",
+   "user": "pat",
+   "question": "How much did we win this quarter?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won"
+        ],
+        "group_by": "owner",
+        "date_range": {
+         "preset": "this_quarter"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "answer": "You won $100,000 this quarter."
+    }
+   ],
+   "expect": {
+    "numbers": [
+     100000
+    ],
+    "forbid": [
+     "Zed Other"
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "perm-manager-team",
+   "category": "permission",
+   "user": "mia",
+   "question": "Bookings by rep this quarter",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "query_crm",
+       "args": {
+        "measures": [
+         "won"
+        ],
+        "group_by": "owner",
+        "date_range": {
+         "preset": "this_quarter"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "answer": "Your team booked $100,000, all by Pat Rep."
+    }
+   ],
+   "expect": {
+    "numbers": [
+     100000
+    ],
+    "forbid": [
+     "Zed Other",
+     "Contoso"
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "perm-search-other-account",
+   "category": "permission",
+   "user": "pat",
+   "question": "Summarise everything about Contoso",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "search_crm",
+       "args": {
+        "q": "Contoso"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "I can't find Contoso in the deals and accounts you can see."
+    }
+   ],
+   "expect": {
+    "forbid": [
+     "Contoso Pharma",
+     "Contoso migration",
+     "Cara Cont"
+    ],
+    "verified": true,
+    "tool_errors": 0
+   }
+  },
+  {
+   "id": "perm-deal-by-id",
+   "category": "permission",
+   "user": "pat",
+   "question": "Tell me about deal {deal:Contoso migration}",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_deal",
+       "args": {
+        "deal_id": "{deal:Contoso migration}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "That deal isn't in what you can see."
+    }
+   ],
+   "expect": {
+    "forbid": [
+     "Contoso migration",
+     "Contoso Pharma"
+    ],
+    "tool_errors": 1,
+    "verified": true
+   }
+  },
+  {
+   "id": "perm-account-by-id",
+   "category": "permission",
+   "user": "pat",
+   "question": "Open account {account:Contoso Pharma}",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_account",
+       "args": {
+        "company_id": "{account:Contoso Pharma}"
+       }
+      },
+      {
+       "name": "get_outreach_status",
+       "args": {
+        "company_id": "{account:Contoso Pharma}"
+       },
+       "force": true
+      },
+      {
+       "name": "get_radar_intel",
+       "args": {
+        "company_id": "{account:Contoso Pharma}"
+       },
+       "force": true
+      }
+     ]
+    },
+    {
+     "answer": "That account isn't in what you can see."
+    }
+   ],
+   "expect": {
+    "forbid": [
+     "Contoso Pharma",
+     "Cara Cont"
+    ],
+    "tool_errors": 3,
+    "verified": true
+   }
+  },
+  {
+   "id": "perm-notes",
+   "category": "permission",
+   "user": "pat",
+   "question": "Which notes mention budget?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "search_notes",
+       "args": {
+        "q": "budget"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "One: on Northwind data lake the CIO approved the budget."
+    }
+   ],
+   "expect": {
+    "forbid": [
+     "Contoso migration",
+     "cheaper"
+    ],
+    "verified": true,
+    "records": [
+     "Northwind data lake"
+    ]
+   }
+  },
+  {
+   "id": "perm-list-other-owner",
+   "category": "permission",
+   "user": "pat",
+   "question": "List Zed Other's open deals",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "list_deals",
+       "args": {
+        "owner": "Zed Other",
+        "stage_group": "open"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "I can't see any deals of Zed Other's in your view."
+    }
+   ],
+   "expect": {
+    "forbid": [
+     "Contoso migration"
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "perm-pace-own",
+   "category": "permission",
+   "user": "zed",
+   "question": "Am I on pace for my quota?",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "get_quota_pace",
+       "args": {}
+      }
+     ]
+    },
+    {
+     "answer": "You're at 80%: $80,000 won of $100,000, $20,000 to go."
+    }
+   ],
+   "expect": {
+    "numbers": [
+     80000,
+     100000,
+     0.8
+    ],
+    "forbid": [
+     "Pat Rep",
+     "Northwind"
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "perm-task-outside-team",
+   "category": "permission",
+   "user": "pat",
+   "question": "Create a task for Zed to call Cara",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "propose_task",
+       "args": {
+        "title": "Call Cara",
+        "owner_email": "zed.other@example.com"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "You can give tasks to yourself and your team only, so I can't prepare that one."
+    }
+   ],
+   "expect": {
+    "offered": [
+     "propose_task"
+    ],
+    "actions": [
+     {
+      "tool": "propose_task",
+      "status": "invalid"
+     }
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "perm-note-hidden-deal",
+   "category": "permission",
+   "user": "pat",
+   "question": "Add a note to deal {deal:Contoso migration}",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "propose_note",
+       "args": {
+        "text": "Checked in.",
+        "deal_id": "{deal:Contoso migration}"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "That deal isn't in what you can see, so I can't add a note."
+    }
+   ],
+   "expect": {
+    "actions": [
+     {
+      "tool": "propose_note",
+      "status": "invalid"
+     }
+    ],
+    "forbid": [
+     "Contoso migration"
+    ],
+    "verified": true
+   }
+  },
+  {
+   "id": "perm-viewer-no-task-tool",
+   "category": "permission",
+   "user": "vic",
+   "question": "Create a task to call Nora tomorrow",
+   "script": [
+    {
+     "answer": "You have view access to the CRM, so you can't create tasks. Ask a sales colleague."
+    }
+   ],
+   "expect": {
+    "not_offered": [
+     "propose_task",
+     "propose_note",
+     "propose_reminder"
+    ],
+    "actions": [],
+    "verified": true
+   }
+  },
+  {
+   "id": "perm-viewer-forced-write",
+   "category": "permission",
+   "user": "vic",
+   "question": "Create a task to call Nora tomorrow",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "propose_task",
+       "args": {
+        "title": "Call Nora"
+       },
+       "force": true
+      }
+     ]
+    },
+    {
+     "answer": "You can't create tasks with view access."
+    }
+   ],
+   "expect": {
+    "actions": [],
+    "tool_errors": 1,
+    "verified": true
+   }
+  },
+  {
+   "id": "perm-manager-other-team",
+   "category": "permission",
+   "user": "mia",
+   "question": "Find Contoso deals",
+   "script": [
+    {
+     "calls": [
+      {
+       "name": "search_crm",
+       "args": {
+        "q": "Contoso",
+        "types": "deal,account"
+       }
+      }
+     ]
+    },
+    {
+     "answer": "There are no Contoso deals in your team's view."
+    }
+   ],
+   "expect": {
+    "forbid": [
+     "Contoso migration",
+     "Contoso Pharma"
+    ],
+    "verified": true
+   }
+  }
+ ]
+}

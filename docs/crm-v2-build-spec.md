@@ -623,3 +623,21 @@ Decisions (the simplest option where §6 is open):
 - Existing tests changed by the spec: the start-up purge tests in `tests/test_storage.py` now check that start-up never
   deletes CRM data, that imports do not wait for a marker, and that the owner purge resets the pull; the purge-marker
   setup lines were removed from the CRM test modules.
+
+### BE-COPILOT: Sol for CRM (§13)
+
+Code: `crm_copilot.py` (router `/api/admin/crm/copilot`, mounted before `crm.router`), tools registered in the tool registry on surface `copilot`. Eval: `evals/crm_copilot_golden.json` (55 synthetic cases: routing, multi-step, comparison, permission) and `evals/crm_copilot_eval.py` (offline scripted fake LLM; `tests/test_crm_copilot.py::test_offline_eval_gate` runs its gates in the suite).
+
+API
+- `GET /threads?limit=` → `{threads[{id, title, created_at, updated_at, message_count}], retention_days}`; `GET /threads/{id}` (own only, else 404); `DELETE /threads/{id}` (204).
+- `POST /messages {message, thread_id?, context?: {obj: deal|company|contact|organization, id}}` → `text/event-stream`. Events, in order: `{event:"thread", thread_id, message_id, title}`, `{event:"status", text, tool?, ref?, round?}`, `{event:"tool", tool, ref, ok, ...}`, `{event:"action", action}`, `{delta}` chunks, then `{event:"answer", text, charts[], records[], caveats[], verified, unverified[], tools[]}` and `{done:true}`; `{error}` on failure. 503 `{code, message}` when Sol for CRM is off or no allowed provider is set up; 503 when busy.
+- `POST /confirm {thread_id, action_id, decision: confirm|cancel}` runs the stored, dry-run-checked action with its single-use token (tied to the person and the exact arguments).
+- `POST /feedback {thread_id, message_id, rating: up|down, comment?}` (stored on the message and in `crm_copilot_feedback`).
+- `GET /suggestions` → `{suggestions[], ready, privacy, code?, message?, providers?}` (codes `copilot_off`, `copilot_not_configured`); `GET /settings`, `PUT /settings {enabled?, privacy?: private_only|any}` (admin only). Sol control overview (`/api/admin/sol`) gains `crm_copilot {enabled, privacy, answer_chain, ready}`.
+- Chart spec: `{id, type, title, x: "label", series[{key, label, rate?}], data[]}` (max 50 rows) built from a tool result's exact data (never typed by the model). Record chips: `{obj, id, name, link, amount?, stage_label?, owner?, company_name?, ...}`.
+
+Decisions
+- Privacy lives in Sol control settings as `crm_copilot_privacy` (default `private_only`) and `crm_copilot_enabled` (default on), not a new settings document.
+- Number check: every figure in the answer must appear in this turn's tool results (with rounding tolerance) or be a sum, difference, ratio or percentage change of two figures from one result. Dates, years and counts ≤ 12 are not checked. Up to 2 retries; what still fails is returned in `unverified` and flagged, never hidden.
+- Scope fix found by the scope tests: `GET /forecast` and pace with `owner=` set to a rep outside the caller's scope leaked that rep's quota. Quota names are now limited to the caller's scope (`crm_insights._named_owners`).
+- Retention: threads 90 days after the last message, feedback a year (storage.py rules, so the owner can see and adjust them).

@@ -145,3 +145,7 @@ Code: `crm_model.py` (rules), `crm.py` (API and import), `crm_links.py` (identit
 
 Code: `crm_work.py` (tasks, timeline, inbox, signals, upkeep), `crm_insights.py` (home, pace, forecast, board, search,
 query, data health), `crm_metrics.py` (the measures). Tests: `tests/test_crm_work.py`.
+
+## Sol for CRM
+
+Sol for CRM is a staff assistant that answers questions from the live CRM. It sees only what you can see. Every figure in an answer is checked against the data it read; a figure it cannot find is flagged. Sol can only propose changes (save a report, create a task, draft a note, set a reminder); nothing changes until you press Confirm. By default only AI providers marked private answer it; an admin can change this in Sol control. Conversations are private to you and are deleted 90 days after the last message. Details: `crm_copilot.py` and the build notes in docs/crm-v2-build-spec.md.

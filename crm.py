@@ -92,6 +92,8 @@ async def ensure_indexes() -> None:
     import crm_work
     await crm_work.ensure_indexes()
     await crm_insights.ensure_indexes()
+    import crm_copilot
+    await crm_copilot.ensure_indexes()
     import crm_sync
     await crm_sync.ensure_indexes()
     await asyncio.gather(

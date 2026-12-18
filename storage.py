@@ -53,6 +53,8 @@ RULES: List[dict] = [
     {"coll": "events", "field": "at_dt", "kind": "date", "days": 180, "floor": 45, "label": "Website page events (raw)"},
     {"coll": "visitors", "field": "last_seen", "kind": "iso", "days": 395, "floor": 90, "label": "Anonymous visitor profiles",
      "filter": {"lead_id": None}, "visitors": True},
+    {"coll": "crm_copilot_threads", "field": "updated_at", "kind": "iso", "days": 90, "floor": 30, "label": "Sol for CRM conversations"},
+    {"coll": "crm_copilot_feedback", "field": "at", "kind": "iso", "days": 365, "floor": 90, "label": "Sol for CRM answer ratings"},
     {"coll": "tool_audit", "field": "at_dt", "kind": "date", "days": 365, "floor": 90, "label": "AI tool audit log"},
     {"coll": "llm_calls", "field": "at_dt", "kind": "date", "days": 400, "floor": 120, "label": "AI model call log"},
 ]

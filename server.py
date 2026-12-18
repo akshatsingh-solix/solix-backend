@@ -239,6 +239,8 @@ import crm_insights  # noqa: E402 - home per persona, pace, forecast, board, sea
 app.include_router(crm_work.router)
 app.include_router(crm_work.inbox_router)
 app.include_router(crm_insights.router)
+import crm_copilot  # noqa: E402 - Sol for CRM, the staff Copilot (/api/admin/crm/copilot)
+app.include_router(crm_copilot.router)
 app.include_router(crm.router)
 import storage  # noqa: E402
 app.include_router(storage.router)
