@@ -327,11 +327,16 @@ async def save_deal(old: dict, new: dict, user: dict, ctx: Ctx, *, stage_changed
     if not events and (old.get("weighted_amount") or 0) != (new.get("weighted_amount") or 0):
         events.append({"field": "weighting", "kind": "reweighted"})
     local = dict(new.get("local_edits") or {})
+
+    def _edit(f):  # what Digiprise had before (kept from the first unsynced edit), so the sync can tell who changed what
+        prev = local.get(f)
+        base = prev["from"] if prev and "from" in prev else old.get(f)
+        local[f] = {"value": new.get(f), "from": base, "at": now_iso(), "by": user.get("email")}
     for ev in diffs:
         if ev["field"] in LOCAL_FIELDS:
-            local[ev["field"]] = {"value": new.get(ev["field"]), "at": now_iso(), "by": user.get("email")}
+            _edit(ev["field"])
     if (new.get("next_step") or None) != (old.get("next_step") or None):
-        local["next_step"] = {"value": new.get("next_step"), "at": now_iso(), "by": user.get("email")}
+        _edit("next_step")
     new["local_edits"] = local
     new["version"] = int(old.get("version") or 0) + 1
     new["updated_at"] = now_iso()
@@ -360,7 +365,7 @@ async def save_deal(old: dict, new: dict, user: dict, ctx: Ctx, *, stage_changed
     if source == "markhub":
         await crm_work.after_deal_change(old, new, rows, user)
     if diffs or lines_changed:
-        await _push("deal.updated", new)
+        await _push("deal.updated", new, [ev["field"] for ev in diffs] + (["lines"] if lines_changed else []), user.get("email"))
     if any(ev["field"] in ("stage", "amount", "owner", "lines") for ev in diffs):
         if _bg():
             import crm_links
@@ -374,15 +379,11 @@ def _line_sig(lines) -> list:
     return [(x.get("product_id"), x.get("family"), x.get("value_usd"), x.get("discount_pct"), x.get("confirmed")) for x in lines or []]
 
 
-async def _push(event: str, d: dict) -> None:
-    """Digiprise gets the change through the outbox; the key is the record and its version, so no edit is dropped."""
-    import ops
-    lines = d.get("lines") or []
-    summary = "; ".join(f"{x.get('product')}: {x.get('value_usd'):,.0f} USD" for x in lines if x.get("value_usd") is not None) or None
-    await ops.digiprise(event, {"deal_id": d.get("external_id"), "markhub_id": d["id"], "name": d.get("name"), "company": d.get("company_name"),
-                                "stage": d.get("stage_label"), "amount": d.get("amount"), "close_date": d.get("close_date"), "owner": d.get("owner"),
-                                "next_step": d.get("next_step"), "products": d.get("line_products") or d.get("products"), "lines_summary": summary,
-                                "pipeline": d.get("pipeline_key")}, key=f"crm:{event}:{d['id']}:{d.get('version') or 0}")
+async def _push(event: str, d: dict, changed: Optional[List[str]] = None, by: Optional[str] = None) -> None:
+    """Digiprise gets the change through the outbox (two_way mode, crm_push): key = deal id and version, so no edit is
+    dropped; an update carries only the fields that changed."""
+    import crm_push
+    await crm_push.record("deal", d, "create" if event == "deal.created" else "update", changed, by)
 
 
 # --- Models ---------------------------------------------------------------------------------------------------------------
@@ -584,7 +585,7 @@ async def create_deal(body: DealCreate, user: dict = Depends(get_current_admin))
     await crm_links.set_link("deal_contact", did, contact["id"], user, primary=True)
     await _apply_roles(did, None, body.contact_roles, user)
     await crm_links._after_change(deal_ids=[did])
-    await _push("deal.created", doc)
+    await _push("deal.created", doc, by=user.get("email"))
     return await crm.get_deal(did, user)
 
 

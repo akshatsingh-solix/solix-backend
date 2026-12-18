@@ -287,12 +287,14 @@ async def _connectors(access: dict) -> list:
         _last("webhook_events", {"source": "instantly"}, "received_at"),
         _last("webhook_events", {"source": "dripify"}, "received_at"),
         _last("ops_outbox", {"target": "digiprise", "status": "sent"}, "done_at"),
-        _count("ops_outbox", {"target": "digiprise", "status": "failed", "done_at": {"$gte": _ago(24)}}),
+        _count("ops_outbox", {"target": "digiprise", "status": {"$in": ["failed", "dead_letter"]}, "done_at": {"$gte": _ago(24)}}),
         _last("ops_outbox", {"target": "slack", "status": "sent"}, "done_at"),
         _count("ops_outbox", {"target": "slack", "status": "failed", "done_at": {"$gte": _ago(24)}}),
         _last("llm_calls", {}, "at"),
         _count("llm_calls", {"at": {"$gte": _ago(24)}, "ok": False}),
     )
+    import crm_sync
+    dp = await crm_sync.health()
     providers = [p.name for p in llm.configured_providers()]
     slack_on = [c for c, url in (cfg.get("slack") or {}).items() if url]
 
@@ -314,9 +316,16 @@ async def _connectors(access: dict) -> list:
             link="/admin/outbound?tab=deliverability", feature="outbound"),
         row("dripify", "Dripify", "LinkedIn hand-off into campaigns built in Dripify", "both", linkedin.ready(), dripify_last,
             detail="DRIPIFY_API_KEY set" if linkedin.ready() else "add DRIPIFY_API_KEY to enable", link="/admin/outbound?tab=deliverability", feature="outbound"),
-        row("digiprise", "DigiPrise CRM", "System of record: leads, replies and MQLs pushed after the CRM write", "out",
-            bool(cfg.get("digiprise_enabled") and cfg.get("digiprise_url")), digi_last, digi_failed,
-            detail="pushes queue and retry" if cfg.get("digiprise_url") else "set the DigiPrise URL in Settings > Integrations", link="/admin/settings", feature="settings"),
+        row("digiprise", "Digiprise CRM", "System of record: MarkHub changes, MQLs, replies and erasures pushed through the outbox", "out",
+            bool(cfg.get("digiprise_enabled")), digi_last, digi_failed,
+            detail=(f"two-way; {dp['outbox']['pending']} waiting, {dp['outbox']['dead_letter']} dead letter(s)" if dp["mode"] == "two_way"
+                    else "lead events only" if cfg.get("digiprise_enabled") else "switch the Digiprise connection to two-way in Settings"),
+            link="/admin/settings#digiprise", feature="settings"),
+        row("digiprise_pull", "Digiprise CRM (pull)", "Deals, accounts and contacts brought in from Digiprise (pull and webhook)", "in",
+            dp["mode"] in ("pull", "two_way") and dp["configured"], dp["last_pull"].get("at"), 0 if dp["ok"] or dp["mode"] not in ("pull", "two_way") else 1,
+            detail=(("lag unknown" if dp["lag_hours"] is None else f"{dp['lag_hours']} h behind Digiprise") + ("; resuming a partial pull" if dp["partial"] else "")
+                    if dp["mode"] in ("pull", "two_way") else ("shadow: comparing without writing" if dp["mode"] == "shadow" else "connection off: CRM data comes from imports")),
+            link="/admin/settings#digiprise", feature="settings"),
         row("slack", "Slack", "Rep alerts: #replies, #pipeline, #conflicts, #watchdog", "out", bool(slack_on), slack_last, slack_failed,
             detail=f"{len(slack_on)} of 4 channels" if slack_on else "no channel webhooks set", link="/admin/settings", feature="settings"),
         row("llm", "AI models", "Openers, deep dives, reply classification", "both", bool(providers), llm_last, llm_fail_24h,

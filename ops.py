@@ -85,16 +85,33 @@ async def last_run(job: str, status: Optional[str] = "ok") -> Optional[dict]:
 # --- Integrations settings --------------------------------------------------------
 
 async def integrations() -> dict:
+    """Slack channels, plus the Digiprise push as the one Digiprise connection sees it (crm_sync.connection): the old
+    `digiprise_url` / `digiprise_enabled` here are read there as fallbacks for the events address."""
     doc = await _db().settings.find_one({"key": "integrations"}, {"_id": 0}) or {}
     slack = {c: (doc.get("slack") or {}).get(c) or os.environ.get(f"SLACK_WEBHOOK_{c.upper()}") for c in SLACK_CHANNELS}
+    import crm_sync
+    c = await crm_sync.connection()
     return {
         "slack": slack,
-        "digiprise_url": doc.get("digiprise_url") or os.environ.get("DIGIPRISE_URL"),
-        "digiprise_enabled": bool(doc.get("digiprise_enabled", bool(os.environ.get("DIGIPRISE_URL")))),
+        "digiprise_url": c.get("events_url") or None,
+        "digiprise_enabled": bool((c.get("push_events") and c.get("events_url")) or (c["mode"] == "two_way" and c["base_url"])),
+        "digiprise_mode": c["mode"],
     }
 
 
 # --- Outbox -----------------------------------------------------------------------
+
+class RetryLater(Exception):
+    """The receiver asked to wait (429, 5xx): retried with backoff, never sooner than `seconds`."""
+
+    def __init__(self, message: str, seconds: Optional[float] = None):
+        super().__init__(message)
+        self.seconds = seconds
+
+
+class Permanent(Exception):
+    """The receiver refused the item (4xx): retrying won't help. Digiprise items become dead letters."""
+
 
 async def enqueue(target: str, event: str, payload: dict, key: Optional[str] = None) -> Optional[dict]:
     """Queue one outbound delivery. `key` makes it idempotent (same key = sent once)."""
@@ -112,10 +129,9 @@ async def notify(channel: str, text: str, *, event: str = "message", key: Option
 
 
 async def digiprise(event: str, data: dict, key: Optional[str] = None) -> None:
-    """One-way push to the reps' CRM view. Postgres-free: the event is the contract."""
-    cfg = await integrations()
-    if cfg["digiprise_enabled"] and cfg["digiprise_url"]:
-        await enqueue("digiprise", event, data, key)
+    """A lead, reply or suppression event for Digiprise, through the one Digiprise connection (crm_push.event)."""
+    import crm_push
+    await crm_push.event(event, data, key)
 
 
 async def _deliver(client: httpx.AsyncClient, item: dict, cfg: dict) -> str:
@@ -127,15 +143,9 @@ async def _deliver(client: httpx.AsyncClient, item: dict, cfg: dict) -> str:
         r = await client.post(url, json={"text": payload.get("text", "")}, timeout=20)
         r.raise_for_status()
         return "sent"
-    if target == "digiprise":
-        if not cfg["digiprise_url"]:
-            return "skipped"
-        headers = {"Content-Type": "application/json", "Idempotency-Key": item.get("key") or item["id"]}
-        if os.environ.get("DIGIPRISE_TOKEN"):
-            headers["Authorization"] = f"Bearer {os.environ['DIGIPRISE_TOKEN']}"
-        r = await client.post(cfg["digiprise_url"], json={"event": item["event"], "data": payload, "id": item["id"], "sent_at": now_iso()}, headers=headers, timeout=30)
-        r.raise_for_status()
-        return "sent"
+    if target == "digiprise":  # records and events, through the one Digiprise connection
+        import crm_push
+        return await crm_push.deliver(item)
     if target == "email":
         from emailer import email_provider, send_email
         if not email_provider() or not payload.get("to"):
@@ -174,15 +184,28 @@ async def process_outbox(limit: int = 50) -> dict:
                 continue
             try:
                 result = await _deliver(client, item, cfg)
-                await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"status": result, "done_at": now_iso(), "attempts": item["attempts"] + 1}})
+                await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"status": result, "done_at": now_iso(), "attempts": item["attempts"] + 1},
+                                                                       "$unset": {"error": ""}})
                 counts[result] = counts.get(result, 0) + 1
             except Exception as exc:  # noqa: BLE001 - any receiver failure is retried
+                import crm_push
+                if isinstance(exc, crm_push.Wait):  # not a failure: something it needs comes first
+                    nxt = (datetime.now(timezone.utc) + timedelta(seconds=exc.seconds)).isoformat()
+                    await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"error": str(exc)[:300], "next_attempt_at": nxt, "lease_until": None}})
+                    counts["waiting"] = counts.get("waiting", 0) + 1
+                    continue
                 n = item["attempts"] + 1
-                if n >= len(RETRY_MINUTES) + 1:
-                    await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"status": "failed", "attempts": n, "error": str(exc)[:300], "done_at": now_iso()}})
+                gone = "dead_letter" if item["target"] == "digiprise" else "failed"
+                if isinstance(exc, Permanent) or n >= len(RETRY_MINUTES) + 1:
+                    await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"status": gone, "attempts": n, "error": str(exc)[:300], "done_at": now_iso()}})
                     counts["failed"] += 1
+                    if gone == "dead_letter":
+                        counts["dead_letter"] = counts.get("dead_letter", 0) + 1
                 else:
-                    nxt = (datetime.now(timezone.utc) + timedelta(minutes=RETRY_MINUTES[n - 1])).isoformat()
+                    wait = RETRY_MINUTES[n - 1] * 60
+                    if isinstance(exc, RetryLater) and exc.seconds:
+                        wait = max(wait, exc.seconds)
+                    nxt = (datetime.now(timezone.utc) + timedelta(seconds=wait)).isoformat()
                     await _db().ops_outbox.update_one({"id": item["id"]}, {"$set": {"attempts": n, "error": str(exc)[:300], "next_attempt_at": nxt, "lease_until": None}})
                     counts["retry"] += 1
     return counts
@@ -220,7 +243,7 @@ async def watchdog() -> list:
         last_run("radar_daily", None), last_run("radar_daily"), db.settings.find_one({"key": "outbound"}, {"_id": 0}), last_run("outbound_tick"),
         db.companies.count_documents({"strength": "Strong", "owner": {"$in": [None, ""]}, "created_at": {"$lte": _ago(24)}, "excluded_reason": None}),
         db.companies.count_documents({"route_basis": "needs_routing", "strength": {"$in": ["Strong", "Medium"]}}),
-        db.ops_outbox.count_documents({"status": "failed", "done_at": {"$gte": _ago(24)}}))
+        db.ops_outbox.count_documents({"status": {"$in": ["failed", "dead_letter"]}, "done_at": {"$gte": _ago(24)}}))
     out = out or {}
     if collect:
         fresh = bool(good and good["started_at"] >= _ago(26))
@@ -531,7 +554,7 @@ async def health():
     db = _db()
     checks, runs, pending, failed, alerts, links = await asyncio.gather(
         watchdog(), db.ops_runs.find({}, {"_id": 0, "notes": 0}).sort("started_at", -1).to_list(40), db.ops_outbox.count_documents({"status": "pending"}),
-        db.ops_outbox.count_documents({"status": "failed"}), db.ops_alerts.find({}, {"_id": 0}).sort("created_at", -1).to_list(20), integrations())
+        db.ops_outbox.count_documents({"status": {"$in": ["failed", "dead_letter"]}}), db.ops_alerts.find({}, {"_id": 0}).sort("created_at", -1).to_list(20), integrations())
     return {"checks": checks, "runs": runs, "outbox": {"pending": pending, "failed": failed}, "alerts": alerts, "integrations": links}
 
 
@@ -563,9 +586,9 @@ class IntegrationsIn(BaseModel):
 
 @router.get("/integrations")
 async def get_integrations():
-    return {**await integrations(), "env": {
+    return {**await integrations(), "digiprise_moved": "Digiprise is set up in one place now: Settings > Digiprise connection", "env": {
         "instantly": bool(os.environ.get("INSTANTLY_API_KEY")), "instantly_webhook_secret": bool(os.environ.get("INSTANTLY_WEBHOOK_SECRET")),
-        "digiprise_token": bool(os.environ.get("DIGIPRISE_TOKEN")), "reacher": bool(os.environ.get("REACHER_URL")),
+        "digiprise_token": bool(os.environ.get("DIGIPRISE_API_TOKEN") or os.environ.get("DIGIPRISE_TOKEN")), "reacher": bool(os.environ.get("REACHER_URL")),
         "crustdata": bool(os.environ.get("CRUSTDATA_API_KEY")), "ops_token": bool(os.environ.get("OPS_TOKEN")),
     }}
 
@@ -576,7 +599,13 @@ async def put_integrations(body: IntegrationsIn):
     for url in [u for u in slack.values() if u] + ([body.digiprise_url] if body.digiprise_url else []):
         if not url.startswith("https://"):
             raise HTTPException(status_code=422, detail="Webhook addresses must start with https://")
-    await _db().settings.update_one({"key": "integrations"}, {"$set": {"slack": slack, "digiprise_url": body.digiprise_url, "digiprise_enabled": body.digiprise_enabled, "updated_at": now_iso()}}, upsert=True)
+    await _db().settings.update_one({"key": "integrations"}, {"$set": {"slack": slack, "updated_at": now_iso()}}, upsert=True)
+    if body.digiprise_url is not None or "digiprise_enabled" in body.model_fields_set:
+        # Older screens still send the Digiprise fields: they land on the one Digiprise connection (events address).
+        sets = {"push_events": body.digiprise_enabled}
+        if body.digiprise_url is not None:
+            sets["events_url"] = body.digiprise_url.rstrip("/")
+        await _db().settings.update_one({"key": "digiprise_connection"}, {"$set": sets}, upsert=True)
     return await get_integrations()
 
 

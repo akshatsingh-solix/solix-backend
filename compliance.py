@@ -386,6 +386,8 @@ async def erase(email: str, by: str) -> dict:
     await db.suppression.update_one({"email_hash": email_hash(email)}, {"$set": {"email": None}})
     if os.environ.get("INSTANTLY_API_KEY"):
         await ops.enqueue("instantly_delete", "erasure", {"email": email}, key=f"erase:{email_hash(email)}")
+    import crm_push
+    counts["crm_contacts"] = await crm_push.erase(email, by)  # CRM copies anonymised; Digiprise asked to anonymise by contactId
     await ops.digiprise("contact.erased", {"email_hash": email_hash(email)}, key=f"dp-erase:{email_hash(email)}")
     rec = {"id": str(uuid.uuid4()), "email_hash": email_hash(email), "requested_by": by, "completed_at": now_iso(), "counts": counts}
     await db.erasure_requests.insert_one(dict(rec))

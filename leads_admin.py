@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import io
+import logging
 import os
 import re
 import secrets
@@ -291,6 +292,12 @@ async def _announce(lead: dict, changes: dict, user: dict) -> None:
         await ops.notify("pipeline", f"{who} → {changes['stage'].upper()} by {user['email']}. Owner: {lead.get('owner') or 'unassigned'}.", event="lead_stage")
     await ops.digiprise("lead.updated", {"lead_id": lead["id"], "email": lead["email"], "stage": lead.get("stage"), "owner": lead.get("owner"),
                                          "account_id": lead.get("company_id"), "by": user["email"]}, key=f"dp-lead-upd:{lead['id']}:{lead.get('stage')}:{lead.get('owner')}")
+    if changes.get("stage"):
+        try:  # an MQL or later stage reaches Digiprise as a contact when the connection is two-way (crm_push.py)
+            import crm_push
+            await crm_push.lead(lead, by=user["email"])
+        except Exception:  # noqa: BLE001
+            logging.getLogger("solix.leads").exception("Digiprise contact push for a lead failed")
 
 
 @router.patch("/leads/{lead_id}", dependencies=[can_work])

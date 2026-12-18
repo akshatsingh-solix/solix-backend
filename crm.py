@@ -92,6 +92,8 @@ async def ensure_indexes() -> None:
     import crm_work
     await crm_work.ensure_indexes()
     await crm_insights.ensure_indexes()
+    import crm_sync
+    await crm_sync.ensure_indexes()
     await asyncio.gather(
         db.crm_deals.create_index("id", unique=True), db.crm_deals.create_index("match_key"), db.crm_deals.create_index("external_id", sparse=True),
         db.crm_deals.create_index("company_id"), db.crm_deals.create_index([("stage_group", 1), ("close_date", 1)]), db.crm_deals.create_index("owner"),
@@ -213,31 +215,84 @@ ORIGIN = {"csv": "digiprise_csv", "api": "digiprise_api", "webhook": "digiprise_
 
 _SKIP_EXTRA = {"deal": 80, "company": 10, "contact": 8}
 _LOCAL_FIELDS = ("stage", "amount", "close_date", "owner", "next_step", "forecast_category")
+# Field ownership (spec §6): when both sides changed a field and the change times tie (or Digiprise sent none), the
+# owner's value stays. Digiprise owns what its users maintain; MarkHub owns what only MarkHub has.
+DIGIPRISE_OWNED = {"deal": {"name", "stage", "pipeline", "owner", "close_date", "amount"},
+                   "company": {"name", "domain", "owner", "country", "industry"},
+                   "contact": {"name", "email", "title", "owner", "country"}}
 
 
-def _keep_local(existing: dict, new: dict) -> dict:
-    """A change made in MarkHub stays until Digiprise reports an edit made after it."""
+def _later(a: Optional[str], b: Optional[str]) -> Optional[bool]:
+    """Is change time `a` later than `b`, to the second? None when it can't be told (missing, or the same second; a
+    date without a time compares by day)."""
+    if not a or not b:
+        return None
+    a, b = a.replace("Z", "")[:19], b.replace("Z", "")[:19]
+    if len(a) < 19 or len(b) < 19:
+        a, b = a[:10], b[:10]
+    if a == b:
+        return None
+    return a > b
+
+
+def _restage(new: dict, existing: dict, at: str) -> None:
+    """Stage-derived fields for a stage kept from a MarkHub edit (probability and weighted value follow in crm_deals.derive)."""
+    st = cm.STAGE_BY_KEY.get(new.get("stage")) or cm.stage_of(new.get("stage"))
+    new.update({"stage_label": st["label"], "stage_group": st["group"], "stage_order": st["order"], "phase": st["phase"]})
+    if st["group"] in ("won", "lost", "no_opp"):
+        new["closed_on"] = existing.get("closed_on") if existing.get("stage") == st["key"] and existing.get("closed_on") else (at or "")[:10] or new.get("closed_on")
+    else:
+        new["closed_on"] = None
+    new["overdue"] = bool(st["group"] == "open" and new.get("close_date") and new["close_date"] < (at or "")[:10])
+    new["stalled"] = False if st["group"] != "open" else new.get("stalled")
+
+
+def resolve_local(obj: str, existing: dict, new: dict, src_at: Optional[str] = None, *, pending_push: bool = False,
+                  conflicts: Optional[list] = None, source: str = "csv") -> dict:
+    """Per field, which value stays when a MarkHub edit meets an incoming Digiprise row. Returns the edits still kept.
+
+    * Digiprise now has MarkHub's value: in step, the edit is done.
+    * Digiprise still has the value from before the edit: it did not change the field, MarkHub's value stays.
+    * Both changed it: the later change wins, to the second (Digiprise `modifiedDate` vs the edit time). A tie, or no
+      Digiprise time, goes to the field's owner, or to MarkHub while its push of the edit is still waiting. Logged.
+    """
     local = dict(existing.get("local_edits") or {})
     if not local:
         return {}
-    src_modified = new.get("last_modified") or ""
+    src_at = src_at or new.get("_ts") or new.get("last_modified")
     kept = {}
     for f, edit in list(local.items()):
-        if (edit.get("at") or "")[:10] > src_modified:
-            new[f] = edit.get("value")
+        mine, theirs = edit.get("value"), new.get(f)
+        if (mine in _BLANK and theirs in _BLANK) or mine == theirs:
+            continue
+        if "from" in edit and (theirs == edit.get("from") or (theirs in _BLANK and edit.get("from") in _BLANK)):
+            keep, why = True, None
+        else:
+            later = _later(src_at, edit.get("at"))
+            if later is True:
+                keep, why = False, "digiprise_newer"
+            elif later is False:
+                keep, why = True, "markhub_newer"
+            elif pending_push:
+                keep, why = True, "push_pending"
+            else:
+                keep = f not in DIGIPRISE_OWNED.get(obj, set())
+                why = "owner_markhub" if keep else "owner_digiprise"
+            if conflicts is not None:
+                conflicts.append({"id": _id(), "obj": obj, "record_id": existing.get("id"), "name": cm.text(existing.get("name") or existing.get("email"), 120),
+                                  "field": f, "markhub_value": mine, "digiprise_value": theirs, "markhub_at": edit.get("at"), "digiprise_at": src_at,
+                                  "winner": "markhub" if keep else "digiprise", "reason": why, "source": source, "at": now_iso()})
+        if keep:
+            new[f] = mine
             kept[f] = edit
-            if f == "stage":
-                st = cm.STAGE_BY_KEY.get(edit.get("value")) or cm.stage_of(edit.get("value"))
-                new.update({"stage_label": st["label"], "stage_group": st["group"], "stage_order": st["order"], "phase": st["phase"]})
-                # The day it closed follows the kept stage (probability and weighted value follow in crm_deals.derive).
-                if st["group"] in ("won", "lost", "no_opp"):
-                    new["closed_on"] = existing.get("closed_on") if existing.get("stage") == st["key"] and existing.get("closed_on") \
-                        else (edit.get("at") or "")[:10] or new.get("closed_on")
-                else:
-                    new["closed_on"] = None
-                new["overdue"] = bool(st["group"] == "open" and new.get("close_date") and new["close_date"] < (edit.get("at") or "")[:10])
-                new["stalled"] = False if st["group"] != "open" else new.get("stalled")
+            if obj == "deal" and f == "stage":
+                _restage(new, existing, edit.get("at") or "")
     return kept
+
+
+def _keep_local(existing: dict, new: dict) -> dict:
+    """A change made in MarkHub stays until Digiprise reports a later change to that field (resolve_local)."""
+    return resolve_local("deal", existing, new)
 
 
 _BLANK = (None, "", [], {})
@@ -272,9 +327,11 @@ DB_FULL_MESSAGE = ("The database is full: its plan's storage is used up, so noth
 
 async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source: str, import_id: Optional[str] = None,
                  mapping: Optional[Dict[str, str]] = None, full_list: bool = False, by: str = "system", progress=None,
-                 relink_after: bool = True, skip_rows: int = 0, start_counts: Optional[dict] = None) -> dict:
+                 relink_after: bool = True, skip_rows: int = 0, start_counts: Optional[dict] = None, touched: Optional[set] = None,
+                 unmapped: Optional[dict] = None) -> dict:
     """Upsert source rows (raw column -> value) of one object. Returns counts. Idempotent: the same file twice
-    changes nothing the second time."""
+    changes nothing the second time. `touched` collects the ids of the records written or seen; Digiprise IDs that no
+    map knows are counted into `unmapped` (crm_sync.Maps)."""
     if obj not in cm.OBJECTS:
         raise ValueError(f"unknown object {obj}")
     import ops
@@ -291,6 +348,9 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
     resolver = crm_links.Resolver(obj, source)
     import crm_deals
     ctx = await crm_deals.context() if obj == "deal" else None
+    import crm_sync
+    maps = await crm_sync.load_maps()
+    conflicts: list = []
 
     async def flush():
         if not batch:
@@ -299,8 +359,20 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
         ops_: list = []
         events: list = []
         pending: Dict[str, dict] = {}  # records new in this batch
+        olds = [t["id"] for t in targets if t.get("old") and t["old"].get("local_edits")]
+        pushing = set(await _db().ops_outbox.distinct("payload.markhub_id", {"target": "digiprise", "status": {"$in": ["pending", "held"]},
+                                                                             "payload.markhub_id": {"$in": olds}})) if olds else set()
         for (n, extra), t in zip(batch, targets):
             seen_ids.add(t["id"])
+            src_at = n.pop("_ts", None)
+            keep_stage, keep_owner = n.pop("_keep_stage", None), n.pop("_keep_owner", None)
+            if t.get("old"):  # a Digiprise ID no map knows yet: the stored value stays (counted in the maps' "unmapped")
+                if keep_stage:
+                    for k in ("stage_raw", "stage", "stage_label", "stage_group", "stage_order", "phase", "closed_on", "probability", "weighted_amount"):
+                        if t["old"].get(k) is not None:
+                            n[k] = t["old"][k]
+                if keep_owner and t["old"].get("owner"):
+                    n["owner"], n["owner_active"] = t["old"]["owner"], t["old"].get("owner_active", True)
             doc = {**n, "extra": extra, "source": source, "in_source": True, "synced_at": sync_at, "import_id": import_id,
                    "fingerprints": cm.fingerprints(obj, n)}
             doc["match_key"] = f"dp:{n['external_id']}" if n.get("external_id") else (doc["fingerprints"] or [f"markhub:{t['id']}"])[0]
@@ -312,6 +384,9 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                 counts["merged_duplicates"] += 1
                 continue
             old = t["old"]
+            if old and old.get("erased"):  # GDPR erasure: the person never comes back with a later export or pull
+                counts["erased_skipped"] += 1
+                continue
             if old and t["dup"]:  # the same record earlier in this file: the later row only fills blanks
                 sets = {k: v for k, v in _compact(doc, obj).items() if old.get(k) in _BLANK and k not in ("id", "match_key", "extra")}
                 if sets:
@@ -327,7 +402,7 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                 else:
                     doc["origin"] = "markhub" if old.get("source") == "markhub" else ORIGIN.get(source, "digiprise_csv")
                 if obj == "deal":
-                    kept = _keep_local(old, doc)
+                    kept = resolve_local(obj, old, doc, src_at, pending_push=old["id"] in pushing, conflicts=conflicts, source=source)
                     doc["local_edits"] = kept
                     crm_deals.derive(doc, ctx, prev=old)
                     for ev in cm.diff_deal(old, doc):
@@ -340,8 +415,9 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                         events.append({"id": _id(), "deal_id": old["id"], "at": today, "detected_at": sync_at, "source": source, "kind": "restored", "field": None})
                 else:
                     for k, v in old.items():  # never lose a value the newer row left blank
-                        if doc.get(k) in (None, "", []) and v not in (None, "", []) and k not in ("extra",):
+                        if doc.get(k) in (None, "", []) and v not in (None, "", []) and k not in ("extra", "local_edits"):
                             doc[k] = v
+                    doc["local_edits"] = resolve_local(obj, old, doc, src_at, pending_push=old["id"] in pushing, conflicts=conflicts, source=source)
                     if old.get("placeholder") or old.get("created_from") == "deal":  # the export now has the real account
                         doc["placeholder"] = None
                         doc["created_from"] = None
@@ -379,6 +455,10 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
         if events:
             await _db().crm_deal_events.insert_many(events)
             counts["events"] += len(events)
+        if conflicts:
+            await _db().crm_sync_conflicts.insert_many([dict(x) for x in conflicts])
+            counts["conflicts"] += len(conflicts)
+            conflicts.clear()
         batch.clear()
 
     fixed_mapping = mapping is not None
@@ -398,7 +478,10 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
             mapping = cm.build_mapping(obj, sorted(headers), cfg["mapping"].get(obj))
         try:
             base, extra = cm.read_row(obj, row, mapping, keep_extra=_SKIP_EXTRA[obj])
+            maps.apply(obj, base)
+            ts_header = next((h for h, f in mapping.items() if f == "last_modified"), None)
             n = cm.NORMALISERS[obj](base, today=today, aliases=aliases, legacy_before=cfg.get("legacy_before"), stalled_days=cfg.get("stalled_days"))
+            n["_ts"] = cm.parse_datetime(row.get(ts_header)) if ts_header else None
         except Exception as exc:  # one bad row never stops an import
             counts["failed"] += 1
             if counts["failed"] <= 5:
@@ -434,6 +517,13 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
             counts["removed"] = len(ids)
     if resolver.ambiguous:
         counts["ambiguous_matches"] += resolver.ambiguous
+    if touched is not None:
+        touched.update(seen_ids)
+    for kind, c in maps.unmapped.items():
+        if c:
+            counts[f"unmapped_{kind}"] += sum(c.values())
+            if unmapped is not None:
+                unmapped.setdefault(kind, Counter()).update(c)
     cache.bump("crm")
     if relink_after:
         counts.update({f"linked_{k}": v for k, v in (await relink()).items()})
@@ -1809,8 +1899,6 @@ async def start_import(upload_id: str, body: ImportIn, user: dict = Depends(get_
         raise HTTPException(status_code=404, detail="Upload not found: start again")
     up = await _db().crm_uploads.find_one({"id": upload_id}, {"_id": 0}) or {}
     import storage
-    if not await storage.one_time_done():
-        raise HTTPException(status_code=409, detail="The database clean-up is still finishing. Try again in a few minutes.")
     room = await storage.room_for(body.object, int(up.get("rows") or 0))
     if not room["ok"]:
         raise HTTPException(status_code=507, detail=(

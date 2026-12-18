@@ -19,7 +19,7 @@ from __future__ import annotations
 import hashlib
 import re
 import unicodedata
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Dict, Iterable, List, Optional, Tuple
 
 OBJECTS = ("deal", "company", "contact")
@@ -352,6 +352,35 @@ def parse_date(v) -> Optional[str]:
         except ValueError:
             continue
     return None
+
+
+def parse_datetime(v) -> Optional[str]:
+    """A Digiprise change time, to the second, in UTC: 'YYYY-MM-DDTHH:MM:SS'. A value without a time stays a date
+    ('YYYY-MM-DD'), so the caller can tell the two apart (the sync compares edits to the second)."""
+    if blank(v):
+        return None
+    if isinstance(v, (int, float)) or (isinstance(v, str) and re.fullmatch(r"\d{12,13}", v.strip())):
+        try:
+            return datetime.fromtimestamp(int(v) / 1000, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        except (ValueError, OSError, OverflowError):
+            return None
+    s = re.sub(r"\s+", " ", str(v)).strip()
+    m = re.match(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}(?::\d{2})?)(\.\d+)?(Z|[+-]\d{2}:?\d{2})?$", s)
+    if m:
+        hms = m.group(2) if len(m.group(2)) == 8 else m.group(2) + ":00"
+        tz = m.group(4) or "Z"
+        tz = "+00:00" if tz == "Z" else (tz if ":" in tz else tz[:3] + ":" + tz[3:])
+        try:
+            dt = datetime.fromisoformat(f"{m.group(1)}T{hms}{tz}")
+        except ValueError:
+            return None
+        return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    for fmt in ("%b %d, %Y %I:%M %p", "%m/%d/%Y %H:%M", "%m/%d/%Y %I:%M %p"):
+        try:
+            return datetime.strptime(s, fmt).strftime("%Y-%m-%dT%H:%M:%S")
+        except ValueError:
+            continue
+    return parse_date(v)
 
 
 def duration_days(v) -> Optional[float]:

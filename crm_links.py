@@ -115,6 +115,7 @@ class Resolver:
         self.used: set = set()           # deals matched by this run: two rows never become one deal
         self.batch_new: List[Tuple[str, dict]] = []
         self.ext_writes: List[Tuple[str, str, str]] = []  # (external_id, markhub_id, claimed_by)
+        self.repoint: List[Tuple[str, str, str]] = []     # map entries whose record is gone, pointed at the record found now
         self.deal_index: Optional[Dict[tuple, List[dict]]] = None
         self.ambiguous = 0
 
@@ -167,6 +168,9 @@ class Resolver:
         if q:
             async for d in self.coll.find({"$or": q}, {"_id": 0, "extra": 0}):
                 docs[d["id"]] = d
+        stale = {e for e, m in ext_map.items() if m not in docs}
+        for e in stale:  # the map points at a record that is gone (a purge): find the record again and re-point the ID
+            ext_map.pop(e)
         follow = {d["merged_into"] for d in docs.values() if d.get("merged_into") and d["merged_into"] not in docs}
         if follow:
             async for d in self.coll.find({"id": {"$in": list(follow)}}, {"_id": 0, "extra": 0}):
@@ -179,7 +183,8 @@ class Resolver:
         deal_idx = await self._deals() if obj == "deal" else None
         for r in rows:
             ext = r.get("external_id")
-            target, claimed = None, False
+            target, claimed, basis = None, False, "id"
+            amb0 = self.ambiguous
             if ext and ext in ext_map:
                 target = ext_map[ext]
             elif ext and ext in legacy_ext:
@@ -189,26 +194,27 @@ class Resolver:
                 while target in docs and docs[target].get("merged_into"):
                     target = docs[target]["merged_into"]
             if not target:
+                basis = "fingerprint"
                 cand = await self._fuzzy(r, docs, deal_idx)
                 if cand:
                     target = cand
                     if ext:
                         claimed = not (docs.get(cand) or {}).get("external_id")
-                        self.ext_writes.append((ext, cand, self.claimed_by))
+                        (self.repoint if ext in stale else self.ext_writes).append((ext, cand, self.claimed_by))
             if target and obj == "deal" and target in self.used and not (ext and ext in ext_map):
                 target = None  # never two rows of one file into one deal
             if not target:
                 target = _id()
                 self.batch_new.append((target, r))
                 if ext:
-                    self.ext_writes.append((ext, target, self.claimed_by))
+                    (self.repoint if ext in stale else self.ext_writes).append((ext, target, self.claimed_by))
                 if obj == "deal":
                     deal_idx[(cm.name_key(r.get("name")), r.get("created_date"))].append({**{k: r.get(k) for k in (
                         "name", "created_date", "amount", "company_key", "company_name", "owner", "close_date", "external_id", "stage")}, "id": target})
-                out.append({"id": target, "old": None, "dup": False, "claimed": False, "new": True})
+                out.append({"id": target, "old": None, "dup": False, "claimed": False, "new": True, "basis": "new"})
             else:
                 out.append({"id": target, "old": docs.get(target), "dup": target in self.touched and obj != "deal", "claimed": claimed,
-                            "new": target in {i for i, _ in self.batch_new}})
+                            "new": target in {i for i, _ in self.batch_new}, "basis": basis, "ambiguous": self.ambiguous > amb0})
             if obj == "deal":
                 self.used.add(target)
             self.touched.add(target)
@@ -274,9 +280,14 @@ class Resolver:
 
     async def commit(self) -> None:
         """Write the external IDs this batch found, claimed or created."""
+        now = now_iso()
+        if self.repoint:
+            await _db().crm_external_ids.bulk_write([UpdateOne({"obj": self.obj, "system": SYSTEM, "external_id": e},
+                                                               {"$set": {"markhub_id": m, "claimed_at": now, "claimed_by": by}}, upsert=True)
+                                                     for e, m, by in self.repoint], ordered=False)
+            self.repoint = []
         if not self.ext_writes:
             return
-        now = now_iso()
         ops_ = [UpdateOne({"obj": self.obj, "system": SYSTEM, "external_id": e},
                           {"$setOnInsert": {"markhub_id": m, "claimed_at": now, "claimed_by": by}},
                           upsert=True) for e, m, by in dict(((e, m), (e, m, by)) for e, m, by in self.ext_writes).values()]
@@ -1565,8 +1576,10 @@ async def _new_account(body: AccountIn, user: dict, organization_id: Optional[st
                     "region": body.region or (cm.region(None, country) if country else None), "owner": body.owner, "owner_active": True,
                     "industry": body.industry, "segment": body.segment, "origin": "markhub", "source": "markhub", "in_source": True,
                     "fingerprints": cm.fingerprints("company", {"domain": dom, "key": key}), "match_key": f"markhub:{_id()}",
-                    "created_by_markhub": user.get("email"), "first_seen_at": now_iso(), "synced_at": now_iso(), "quality": "partial"})
+                    "created_by_markhub": user.get("email"), "first_seen_at": now_iso(), "synced_at": now_iso(), "quality": "partial", "version": 1})
     await _db().crm_companies.insert_one(dict(doc))
+    import crm_push
+    await crm_push.record("company", doc, "create", by=user.get("email"))
     org = organization_id or body.organization_id
     if org:
         if not await _db().crm_organizations.find_one({"id": org, "merged_into": {"$exists": False}}):
@@ -1729,11 +1742,17 @@ async def patch_account(company_id: str, body: AccountIn, user: dict = Depends(g
     unset = {k: "" for k, v in sets.items() if v in ("", None)}
     sets = {k: v for k, v in sets.items() if v not in ("", None)}
     local = dict(a.get("local_edits") or {})
-    for k in sets:
-        if k in ("name", "owner", "domain", "country", "industry"):
-            local[k] = {"value": sets[k], "at": now_iso(), "by": user.get("email")}
+    changed = [k for k in list(sets) + list(unset) if k in ("name", "owner", "domain", "country", "industry") and (sets.get(k) or None) != (a.get(k) or None)]
+    for k in changed:
+        prev = local.get(k)
+        local[k] = {"value": sets.get(k), "from": prev["from"] if prev and "from" in prev else a.get(k), "at": now_iso(), "by": user.get("email")}
     sets["local_edits"] = local
+    if changed:
+        sets["version"] = int(a.get("version") or 0) + 1
     await _db().crm_companies.update_one({"id": company_id}, {"$set": {**sets, "updated_at": now_iso()}, **({"$unset": unset} if unset else {})})
+    if changed:
+        import crm_push
+        await crm_push.record("company", {**a, **sets, **{k: None for k in unset}}, "update", changed, user.get("email"))
     if body.organization_id is not None:
         if body.organization_id:
             await _get("organization", body.organization_id, user, {"_id": 0})
@@ -1769,11 +1788,13 @@ async def create_contact(body: ContactIn, user: dict = Depends(get_current_admin
                     "owner_active": True, "company_name": acc.get("name"), "company_key": acc.get("key") or cm.company_key(acc.get("name")),
                     "company_id": acc["id"], "company_link": {"origin": "manual", "confidence": 1.0}, "origin": "markhub", "source": "markhub",
                     "in_source": True, "created_by_markhub": user.get("email"), "created_date": now_iso()[:10], "first_seen_at": now_iso(),
-                    "synced_at": now_iso(), "quality": "partial"})
+                    "synced_at": now_iso(), "quality": "partial", "version": 1})
     doc["fingerprints"] = cm.fingerprints("contact", {**doc, "phone": body.phone})
     doc["match_key"] = doc["fingerprints"][0] if doc["fingerprints"] else f"markhub:{doc['id']}"
     await _db().crm_contacts.insert_one(dict(doc))
     await set_link("contact_account", doc["id"], acc["id"], user)
+    import crm_push
+    await crm_push.record("contact", doc, "create", by=user.get("email"))
     cache.bump("crm")
     return await _db().crm_contacts.find_one({"id": doc["id"]}, {"_id": 0})
 
@@ -1804,13 +1825,22 @@ async def patch_contact(contact_id: str, body: ContactIn, user: dict = Depends(g
         hist = [*(c.get("company_history") or []), {"company_id": c.get("company_id"), "until": now_iso()[:10], "by": user.get("email")}][-20:]
         sets.update({"company_history": hist, "company_name": acc.get("name")})
     local = dict(c.get("local_edits") or {})
-    for k in ("name", "title", "owner", "email", "country"):
-        if k in sets:
-            local[k] = {"value": sets[k], "at": now_iso(), "by": user.get("email")}
+    changed = [k for k in ("name", "title", "owner", "email", "country") if k in sets and (sets[k] or None) != (c.get(k) or None)]
+    for k in changed:
+        prev = local.get(k)
+        local[k] = {"value": sets[k] or None, "from": prev["from"] if prev and "from" in prev else c.get(k), "at": now_iso(), "by": user.get("email")}
     sets["local_edits"] = local
+    if moved:
+        changed.append("company_id")
+    if changed:
+        sets["version"] = int(c.get("version") or 0) + 1
     unset = {k: "" for k, v in sets.items() if v in ("", None)}
     sets = {k: v for k, v in sets.items() if v not in ("", None)}
     await _db().crm_contacts.update_one({"id": contact_id}, {"$set": {**sets, "updated_at": now_iso()}, **({"$unset": unset} if unset else {})})
+    if changed:
+        import crm_push
+        await crm_push.record("contact", {**c, **sets, **{k: None for k in unset}, **({"company_id": body.company_id or None} if moved else {})},
+                              "update", changed, user.get("email"))
     if moved:
         if body.company_id:
             await set_link("contact_account", contact_id, body.company_id, user)

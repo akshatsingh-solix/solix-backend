@@ -857,6 +857,11 @@ async def promote_to_lead(company: Optional[dict], person: dict, *, reason: str,
     await ops.digiprise("lead.upserted", {"lead_id": lead["id"], "email": email, "name": lead.get("name"), "company": lead.get("company"), "stage": lead.get("stage"),
                                           "owner": lead.get("owner"), "reason": reason, "account_id": (company or {}).get("id"), "account_score": (company or {}).get("score")},
                         key=f"dp-lead:{lead['id']}:{lead.get('stage')}")
+    try:  # and as a contact, when the Digiprise connection is two-way (crm_push.py)
+        import crm_push
+        await crm_push.lead(lead, by=by)
+    except Exception:  # noqa: BLE001
+        logger.exception("Digiprise contact push for a lead failed")
     return lead
 
 

@@ -420,7 +420,7 @@ async def on_startup():
     if os.environ.get("OPS_LOOP", "1") != "0":
         await _step("resume migrations", resume_interrupted())  # website migration jobs cut short by a restart
         asyncio.create_task(crm.resume_imports())  # CRM imports cut short by a restart
-        asyncio.create_task(storage.startup_tasks())  # one-time CRM clean-up, then storage clean-up
+        asyncio.create_task(storage.startup_tasks())  # storage clean-up (never deletes CRM data)
         asyncio.create_task(_rescore_loop())
         import site_knowledge
         if site_knowledge.sites():  # Sol learns www.solix.com (SOL_WORDPRESS_SITES); daily, after a warm-up

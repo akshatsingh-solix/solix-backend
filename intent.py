@@ -318,6 +318,12 @@ async def rollup_lead(lead_id: str, settings: Optional[dict] = None) -> Optional
         history = (lead.get("stage_history") or []) + [{"stage": stage, "at": now_iso(), "by": "system", "reason": reason}]
         update["stage_history"] = history[-50:]
     await db.leads.update_one({"id": lead_id}, {"$set": update})
+    if update.get("stage") == "mql":
+        try:  # an MQL reaches Digiprise as a contact, through the one Digiprise connection (two_way mode; crm_push.py)
+            import crm_push
+            await crm_push.lead({**lead, **update}, by="scoring")
+        except Exception:  # noqa: BLE001 - scoring never fails because of the CRM push
+            logger.exception("Digiprise push for a new MQL failed")
     return {**lead, **update}
 
 

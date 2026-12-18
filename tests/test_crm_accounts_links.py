@@ -53,8 +53,6 @@ DEALS = [
 def app(isolated_app):
     client, db = isolated_app
     run(crm.ensure_indexes())
-    import storage
-    run(db.settings.update_one({"key": "storage_migrations"}, {"$addToSet": {"done": storage.ONE_TIME}}, upsert=True))
     for obj, rows in (("company", COMPANIES), ("contact", CONTACTS), ("deal", DEALS)):
         run(crm.ingest(obj, rows, source="csv", full_list=obj == "deal"))
     return client, db

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
 import uuid
 from collections import defaultdict
@@ -878,6 +879,12 @@ async def patch_company(company: dict, body: dict, user: dict) -> dict:
         import people
         await people.record_history([people.history_row("company", company, company.get("owner"), company.get("owner_name"), sets["owner"], sets.get("owner_name"),
                                                          "changed by hand", user.get("email", "system"))])
+        if sets["owner"]:
+            try:  # the linked CRM account's owner follows, and Digiprise hears of it (two_way mode; crm_push.py)
+                import crm_push
+                await crm_push.account_owner(company, sets["owner"], user.get("email", "system"))
+            except Exception:  # noqa: BLE001 - the Radar edit stands either way
+                logging.getLogger("solix.radar").exception("Digiprise owner push failed")
     if notes:
         entries = [{"at": now_iso(), "by": user.get("email", "system"), "action": action, "detail": detail[:500]} for action, detail in notes]
         await _db().companies.update_one({"id": company["id"]}, {"$push": {"history": {"$each": entries, "$slice": -100}}})

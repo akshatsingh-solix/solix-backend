@@ -71,8 +71,6 @@ DEALS = [
 def app(isolated_app):
     client, db = isolated_app
     run(crm.ensure_indexes())
-    import storage
-    run(db.settings.update_one({"key": "storage_migrations"}, {"$addToSet": {"done": storage.ONE_TIME}}, upsert=True))
     run(db.settings.update_one({"key": "team"}, {"$set": {"members": [
         {"name": "Pat Rep", "email": "pat.rep@example.com", "reports_to": "Mia Boss"}, {"name": "Mia Boss", "email": "mia.boss@example.com"},
         {"name": "Zed Other", "email": "zed.other@example.com"}]}}, upsert=True))
