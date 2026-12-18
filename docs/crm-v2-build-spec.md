@@ -421,9 +421,10 @@ API notes for later steps and the frontend (all under `/api/admin/crm`):
 - `crm_lines.py` is pure (no I/O): catalogue matching, product parsing and inference, line math, default pipelines, weighting
   (`weigh`, `learned_factors`) and `weighted_waterfall`. `crm_deals.py` holds the I/O, the background jobs and the router
   (included between `crm_links.router` and `crm.router`). `crm.ingest` calls `crm_deals.derive` for every deal.
-- Deal fields: `lines[{line_id, product_id, product, family, kind (licence|service|support), qty, unit_price, discount_pct,
-  currency, value, value_usd, fx_rate, close_date?, source (manual|inferred|import), confirmed, confidence?, evidence?}]`,
-  `amount` (= sum of line `value_usd` when lines exist), `amount_source` (`lines|import`), `source_amount` (the imported amount,
+- Deal fields: `lines[{id, product_id, product, family, kind (license|service|support), qty, unit_price, discount_pct,
+  currency, value, value_usd, fx_rate, fx_at, term_months?, source (manual|inferred), confirmed, confidence?, evidence?}]`
+  (a line's key is `id`; `weighting.lines[].line_id` points to it),
+  `amount` (= sum of line `value_usd` when lines exist), `amount_source` (`lines|legacy`), `source_amount` (the imported amount,
   kept so removing the last line restores it), `product_families`, `line_products`, `product_review`
   (`auto|pending|done|rejected`), `product_proposal` (lines not yet applied), `product_flags` (plain-text reasons),
   `pipeline_key`, `forecast_category` (`commit|best_case|pipeline|omitted`), `weighted_amount`, `probability`
