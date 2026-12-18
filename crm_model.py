@@ -25,6 +25,7 @@ from typing import Dict, Iterable, List, Optional, Tuple
 OBJECTS = ("deal", "company", "contact")
 OBJECT_LABELS = {"deal": "Deals", "company": "Companies", "contact": "Contacts"}
 LEGACY_BEFORE = "2020-01-01"
+STALLED_DAYS = 120  # an open deal this long in one stage is stalled (Settings > CRM > stalled_days)
 LARGE_AMOUNT = 25_000_000  # a single deal above this is flagged for a check
 EMPTY = {"", "--", "-", "n/a", "na", "null", "none", "nan", "undefined", "(no value)", "."}
 
@@ -546,15 +547,27 @@ REGION_FIX = {
 }
 _COUNTRY_REGION = {
     "North America": {"United States", "Canada", "Puerto Rico", "Bermuda"},
-    "Latin America": {"Mexico", "Brazil", "Argentina", "Chile", "Colombia", "Peru", "Costa Rica", "Panama", "Uruguay", "Ecuador", "Venezuela"},
+    "Latin America": {"Mexico", "Brazil", "Argentina", "Chile", "Colombia", "Peru", "Costa Rica", "Panama", "Uruguay", "Ecuador", "Venezuela",
+                      "Bolivia", "Paraguay", "Guatemala", "Honduras", "El Salvador", "Nicaragua", "Dominican Republic", "Jamaica", "Trinidad And Tobago",
+                      "Bahamas", "Barbados", "Cuba"},
     "Middle East & Africa": {"United Arab Emirates", "Saudi Arabia", "Bahrain", "Qatar", "Kuwait", "Oman", "Israel", "Egypt", "Nigeria", "South Africa",
-                             "Kenya", "Ethiopia", "Turkey", "Jordan", "Morocco", "Ghana", "Zimbabwe", "Lebanon"},
+                             "Kenya", "Ethiopia", "Turkey", "Jordan", "Morocco", "Ghana", "Zimbabwe", "Lebanon", "Iraq", "Iran", "Algeria", "Tunisia",
+                             "Libya", "Tanzania", "Uganda", "Rwanda", "Zambia", "Botswana", "Namibia", "Mozambique", "Angola", "Senegal",
+                             "Ivory Coast", "Cameroon", "Mauritius", "Palestine", "Yemen", "Syria", "Sudan"},
     "Asia Pacific": {"India", "Australia", "New Zealand", "Singapore", "Malaysia", "Indonesia", "Thailand", "Philippines", "Japan", "China",
-                     "Hong Kong", "South Korea", "Taiwan", "Vietnam", "Sri Lanka", "Bangladesh", "Pakistan"},
+                     "Hong Kong", "South Korea", "Taiwan", "Vietnam", "Sri Lanka", "Bangladesh", "Pakistan", "Nepal", "Cambodia", "Myanmar",
+                     "Brunei", "Macau", "Mongolia", "Fiji", "Papua New Guinea"},
+    "Europe": {"United Kingdom", "Ireland", "Germany", "France", "Netherlands", "Belgium", "Luxembourg", "Switzerland", "Austria", "Italy", "Spain",
+               "Portugal", "Denmark", "Sweden", "Norway", "Finland", "Iceland", "Poland", "Czechia", "Slovakia", "Hungary", "Romania", "Bulgaria",
+               "Greece", "Croatia", "Slovenia", "Serbia", "Bosnia And Herzegovina", "Montenegro", "North Macedonia", "Albania", "Estonia", "Latvia",
+               "Lithuania", "Ukraine", "Belarus", "Moldova", "Russia", "Cyprus", "Malta", "Monaco", "Liechtenstein", "Andorra", "San Marino",
+               "Gibraltar", "Jersey", "Guernsey", "Isle Of Man", "Georgia", "Armenia", "Azerbaijan", "Kazakhstan", "Uzbekistan"},
 }
 
 
 def region(raw: Optional[str], country_name: Optional[str] = None) -> str:
+    """The sales region: the deal's own region text first, else its country. A country not in any list is "Not recorded"
+    (it used to fall into Europe, which put unknown countries' revenue in the wrong region)."""
     k = name_key(raw)
     if k in REGION_FIX:
         return REGION_FIX[k]
@@ -562,7 +575,6 @@ def region(raw: Optional[str], country_name: Optional[str] = None) -> str:
         for r, cs in _COUNTRY_REGION.items():
             if country_name in cs:
                 return r
-        return "Europe"
     return "Not recorded"
 
 
@@ -639,17 +651,49 @@ def products(raw: Optional[str]) -> List[str]:
     return list(dict.fromkeys(out))
 
 
+# Words that place a product nobody listed above in its line ("SAP Data Access Pack", "AI Agent Studio", "Lakehouse").
+_FAMILY_WORDS = [
+    (r"\b(archiv\w*|data access pack|modules)\b", "Archiving"),
+    (r"\bretire\w*\b", "Application retirement"),
+    (r"\b(eai|ai|genai|agents?)\b", "Enterprise AI"),
+    (r"\b(services?|training|academy|consulting)\b", "Services"),
+    (r"\b(cdp|masking|lakehouse|lake|privacy|governance|discovery|tdm|test data|connectors?)\b", "Data management"),
+    (r"\b(add on|entitlements?)\b", "Add-ons"),
+]
+
+
 def product_family(product: str) -> str:
     k = name_key(re.sub(r"\(.*?\)", "", product))
+    for cand in dict.fromkeys((k, re.sub(r"^solix\s+", "", k))):  # "Solix Academy" is listed with its brand
+        if cand in _FAMILY:
+            return _FAMILY[cand]
     k = re.sub(r"^solix\s+", "", k)
-    if k in _FAMILY:
-        return _FAMILY[k]
     for key, fam in sorted(_FAMILY.items(), key=lambda kv: -len(kv[0])):  # longest name first: "oebs active archiving" before "active archiving"
         if k.startswith(key) or f" {key}" in f" {k}":
             return fam
-    if re.search(r"\beai\b", k):
-        return "Enterprise AI"
+    for rx, fam in _FAMILY_WORDS:
+        if re.search(rx, k):
+            return fam
     return "Other"
+
+
+# --- Forecast category ---------------------------------------------------------------------------------------------
+# Digiprise writes "Committed", "Probable", "Upside", "Pipeline", "Not forecasted" and the closed outcomes; MarkHub
+# forecasts in four buckets.
+
+FORECAST_CATEGORIES = {"commit": "Commit", "best_case": "Best case", "pipeline": "Pipeline", "omitted": "Omitted"}
+_FORECAST_FIX = {"committed": "commit", "commit": "commit", "closed won": "commit", "won": "commit", "probable": "best_case",
+                 "upside": "best_case", "best case": "best_case", "bestcase": "best_case", "pipeline": "pipeline",
+                 "not forecasted": "omitted", "omitted": "omitted", "omit": "omitted", "closed lost": "omitted", "closed no opp": "omitted",
+                 "closed no opportunity": "omitted", "lost": "omitted"}
+
+
+def forecast_category(raw: Optional[str]) -> Optional[str]:
+    """'Committed' -> 'commit'; 'Upside' -> 'best_case'; blank or unknown -> None (the stage's default applies)."""
+    k = name_key(re.sub(r"\(.*?\)", "", raw or "")).replace("_", " ")
+    if not k:
+        return None
+    return k.replace(" ", "_") if k.replace(" ", "_") in FORECAST_CATEGORIES else _FORECAST_FIX.get(k)
 
 
 # --- Deal type and source ------------------------------------------------------------------------------------------
@@ -810,9 +854,13 @@ def _quality(rec: dict, obj: str) -> Tuple[List[str], str]:
     return gaps, ("complete" if not gaps else "partial" if share >= 0.6 else "sparse")
 
 
-def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[Dict[str, str]] = None) -> dict:
-    """One Digiprise deal, cleaned: stage, money, dates, owner, products, region, type, plus its gaps and warnings."""
+def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[Dict[str, str]] = None, legacy_before: Optional[str] = None,
+                   stalled_days: Optional[int] = None) -> dict:
+    """One Digiprise deal, cleaned: stage, money, dates, owner, products, region, type, plus its gaps and warnings.
+    `legacy_before` and `stalled_days` come from Settings > CRM (defaults: LEGACY_BEFORE, STALLED_DAYS)."""
     today = today or date.today().isoformat()
+    legacy_before = legacy_before or LEGACY_BEFORE
+    stalled_days = int(stalled_days or STALLED_DAYS)
     d = dict(raw)
     st = stage_of(d.get("stage_raw"))
     d.update({"stage": st["key"], "stage_label": st["label"], "stage_group": st["group"], "stage_order": st["order"], "phase": st["phase"]})
@@ -825,6 +873,8 @@ def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[
             amount = d["amount_company_currency"]
         else:
             warnings.append(f"Amount is in {cur} and has no USD value: shown as recorded")
+    if cur and cur != "USD" and d.get("amount_raw") is not None and amount != d.get("amount_raw"):
+        d["total_amount"] = d["amount_raw"]  # Total Amount in the deal's currency (product lines split it)
     d["currency"] = cur or "USD"
     d["currency_assumed"] = cur is None
     d["amount"] = amount
@@ -837,6 +887,7 @@ def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[
     d["weighted_amount"] = round(amount * d["probability"], 2) if amount is not None else None
     d["products"] = products(d.get("products_raw"))
     d["product_families"] = sorted({product_family(p) for p in d["products"]}) or []
+    d["forecast_category"] = forecast_category(d.get("forecast_category"))
     d["deal_type"] = deal_type(d.get("deal_type_raw"))
     d["source"] = deal_source(d.get("source_raw"))
     d["country"] = country(d.get("country_raw"))
@@ -882,7 +933,7 @@ def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[
     if d["region"] == "Not recorded" and "Region" not in gaps:
         gaps.append("Region")
     d["gaps"], d["quality"] = gaps, quality
-    d["legacy"] = bool(d.get("created_date") and d["created_date"] < LEGACY_BEFORE)
+    d["legacy"] = bool(d.get("created_date") and d["created_date"] < legacy_before)
     cd = d.get("close_date")
     if cd and cd > "2035-12-31":
         warnings.append(f"Close date {cd} looks like a placeholder")
@@ -893,7 +944,7 @@ def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[
         d["overdue"] = True
     else:
         d["overdue"] = False
-    if st["group"] == "open" and d["days_in_stage"] and d["days_in_stage"] > 120:
+    if st["group"] == "open" and d["days_in_stage"] and d["days_in_stage"] > stalled_days:
         warnings.append(f"In {st['label']} for {int(d['days_in_stage'])} days")
     if d["owner"] and not d["owner_active"]:
         warnings.append(f"Owner {d['owner']} is no longer active")
@@ -904,14 +955,14 @@ def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[
     if amount and amount >= LARGE_AMOUNT:
         warnings.append("Unusually large amount: please check")
     d["warnings"] = warnings
-    d["stalled"] = st["key"] == "stalled" or bool(st["group"] == "open" and d["days_in_stage"] and d["days_in_stage"] > 120)
+    d["stalled"] = st["key"] == "stalled" or bool(st["group"] == "open" and d["days_in_stage"] and d["days_in_stage"] > stalled_days)
     for k in ("amount_raw", "probability_raw", "contact_names_raw", "contact_emails_raw", "time_in_stage_raw", "days_to_close_raw", "products_raw",
               "contact_external_ids_raw"):
         d.pop(k, None)
     return d
 
 
-def normalise_company(raw: dict, *, aliases: Optional[Dict[str, str]] = None, **_) -> dict:
+def normalise_company(raw: dict, *, aliases: Optional[Dict[str, str]] = None, legacy_before: Optional[str] = None, **_) -> dict:
     c = dict(raw)
     c["domain"] = domain_of(c.pop("domain_raw", None)) or domain_of(c.get("website"))
     c["key"] = company_key(c.get("name"))
@@ -924,11 +975,11 @@ def normalise_company(raw: dict, *, aliases: Optional[Dict[str, str]] = None, **
     lc = name_key(c.get("lifecycle_stage"))
     c["is_customer_source"] = lc == "customer" or name_key(c.get("type")) == "customer"
     c["gaps"], c["quality"] = _quality({**c, "domain_raw": c.get("domain"), "owner_raw": c.get("owner"), "country_raw": c.get("country")}, "company")
-    c["legacy"] = bool(c.get("created_date") and c["created_date"] < LEGACY_BEFORE)
+    c["legacy"] = bool(c.get("created_date") and c["created_date"] < (legacy_before or LEGACY_BEFORE))
     return c
 
 
-def normalise_contact(raw: dict, *, aliases: Optional[Dict[str, str]] = None, **_) -> dict:
+def normalise_contact(raw: dict, *, aliases: Optional[Dict[str, str]] = None, legacy_before: Optional[str] = None, **_) -> dict:
     c = dict(raw)
     c["email"] = email(c.pop("email_raw", None))
     c["email_domain"] = domain_of(c["email"]) if c["email"] else None
@@ -945,14 +996,15 @@ def normalise_contact(raw: dict, *, aliases: Optional[Dict[str, str]] = None, **
     c["deleted"] = name_key(c.pop("deleted_flag", None)) in ("true", "yes", "1")
     c["inactive"] = name_key(c.pop("active_flag", None)) in ("false", "no", "0", "inactive")
     c["gaps"], c["quality"] = _quality({**c, "email_raw": c.get("email"), "owner_raw": c.get("owner"), "country_raw": c.get("country")}, "contact")
-    c["legacy"] = bool(c.get("created_date") and c["created_date"] < LEGACY_BEFORE)
+    c["legacy"] = bool(c.get("created_date") and c["created_date"] < (legacy_before or LEGACY_BEFORE))
     return c
 
 
 NORMALISERS = {"deal": normalise_deal, "company": normalise_company, "contact": normalise_contact}
 
-# Fields whose change between two syncs is a "movement" worth recording on the deal's timeline.
-TRACKED = {"stage": "Stage", "amount": "Amount", "close_date": "Close date", "owner": "Owner", "probability": "Probability",
+# Fields whose change between two syncs is a "movement" worth recording on the deal's timeline. Probability is not one:
+# it follows the stage and the weighting rule (crm_lines.weigh), and those changes are recorded themselves.
+TRACKED = {"stage": "Stage", "amount": "Amount", "close_date": "Close date", "owner": "Owner",
            "products": "Products", "deal_type": "Deal type", "forecast_category": "Forecast category", "name": "Deal name"}
 
 
@@ -963,7 +1015,7 @@ def diff_deal(old: dict, new: dict) -> List[dict]:
         a, b = old.get(f), new.get(f)
         if a == b or (a in (None, [], "") and b in (None, [], "")):
             continue
-        if f == "probability" and old.get("stage") != new.get("stage"):
+        if f in ("probability", "forecast_category") and old.get("stage") != new.get("stage"):
             continue  # follows the stage: the stage move already says it
         ev = {"field": f, "from": a, "to": b}
         if f == "stage":
@@ -1006,6 +1058,9 @@ MOVEMENT_LABELS = {
     "removed": "No longer in Digiprise", "probability_changed": "Probability changed", "products_changed": "Products changed",
     "deal_type_changed": "Deal type changed", "forecast_category_changed": "Forecast category changed", "name_changed": "Renamed",
     "note": "Note added", "stage_entered": "Moved to a new stage", "restored": "Back in Digiprise",
+    "lines_changed": "Product lines changed", "reweighted": "Weighting changed", "forecast_changed": "Forecast category changed",
+    "approval_requested": "Approval requested", "approval_approved": "Discount approved", "approval_rejected": "Discount rejected",
+    "contacts_changed": "People changed",
 }
 
 

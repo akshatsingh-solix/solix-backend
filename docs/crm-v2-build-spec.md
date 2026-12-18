@@ -414,3 +414,65 @@ Decisions (the simplest option that meets the brief):
 - Repair "undo" is allowed for the newest applied run only.
 - Account and contact edits in MarkHub are recorded in `local_edits`; protecting them from a later import is the Digiprise sync step.
 
+
+### BE2: products, lines, pipelines, weighting, deal writes
+
+API notes for later steps and the frontend (all under `/api/admin/crm`):
+- `crm_lines.py` is pure (no I/O): catalogue matching, product parsing and inference, line math, default pipelines, weighting
+  (`weigh`, `learned_factors`) and `weighted_waterfall`. `crm_deals.py` holds the I/O, the background jobs and the router
+  (included between `crm_links.router` and `crm.router`). `crm.ingest` calls `crm_deals.derive` for every deal.
+- Deal fields: `lines[{line_id, product_id, product, family, kind (licence|service|support), qty, unit_price, discount_pct,
+  currency, value, value_usd, fx_rate, close_date?, source (manual|inferred|import), confirmed, confidence?, evidence?}]`,
+  `amount` (= sum of line `value_usd` when lines exist), `amount_source` (`lines|import`), `source_amount` (the imported amount,
+  kept so removing the last line restores it), `product_families`, `line_products`, `product_review`
+  (`auto|pending|done|rejected`), `product_proposal` (lines not yet applied), `product_flags` (plain-text reasons),
+  `pipeline_key`, `forecast_category` (`commit|best_case|pipeline|omitted`), `weighted_amount`, `probability`
+  (= weighted / amount), `weighting {lines[{line_id, family, pct, rep_factor, weighted, override?, capped?}], rule_version,
+  pipeline, stage}`, `needs_lines`, `mandate`, `approval {status (pending|approved|rejected), discount_pct, approved_pct?, by?,
+  at?, note?}`, `version`, `total_amount` (raw "Total Amount" when the currency is not USD and it differs).
+- Deal rows (`GET /deals`) add `pipeline_key, amount_source, product_review, needs_lines, line_products, version,
+  primary_contact_id, line_count, unconfirmed_lines, approval`. `GET /deals/{id}` adds the pipeline with stages (pct),
+  `needs_lines` and `forecast_categories`. `GET /meta` adds `product_lines` (with "Unassigned"), `pipeline_list`,
+  `forecast_categories`. Settings add `fx_rates` (merged over the built-in table) and `approval_discount_pct` (default 15).
+- Endpoints: `POST /deals` (201; codes `unknown_pipeline`, `unknown_stage`, `lines_required`, `approval_pending`), `PATCH
+  /deals/{id}` (lines, forecast_category, primary_contact_id, roles, owner), `POST /deals/{id}/move` (returns `deal`,
+  `weighted_before`, `weighted_after`, `weighted_delta`, `weighting`), `POST /deals/{id}/lines`, `PATCH|DELETE
+  /deals/{id}/lines/{line_id}`, `POST /deals/{id}/approval` (`action: request|approve|reject`; 403 unless admin, the
+  owner's manager or the named approver; 409 `not_pending`; 422 `no_approval_needed`); `GET|POST /products`, `PATCH
+  /products/{id}`, `GET|PUT /product-lines`, `POST /products/suggest`, `GET /review/products`, `POST
+  /review/products/{deal_id}` (`action: accept|reject`, optional `lines`); `GET|PUT /pipelines`, `GET|PUT /weighting`, `GET|PUT
+  /quotas`; `POST /repair/products` (`dry_run`, or `undo_run_id`) runs on the existing repair runs framework (kind
+  `products`; `GET /repair/runs` shows it). `GET /movement` adds `weighted_waterfall {steps, reconciles, start, end, scope}`.
+- Errors on writes use `detail = {code, message}`.
+
+Decisions:
+- Lines are applied automatically only when the values come from the deal itself (one product, or the licence / service /
+  support split) with no guessed split, no unknown product and no total mismatch, and every match is at least 0.9.
+  Multi-product deals with a guessed split (list-price ratio, else even) are applied but stay `pending` with confirmed:false.
+  A total mismatch is never applied; it goes to the queue as a proposal. Imports infer too, so new imports are tagged.
+- Inferred lines have stable ids and are never `confirmed`. Lines confirmed or added by a person, and deals reviewed or
+  rejected, are never changed by imports or by the repair job. A rejected deal is not proposed again.
+- Support amounts go into the main licence product's line (kind support). A service amount with no service product named
+  becomes a generic Services line.
+- The line mandate applies to MarkHub writes only: creating a deal, moving its stage, or editing lines on a deal at or after
+  the pipeline's `require_lines_from` stage. Imports are never blocked; legacy deals are exempt until a person edits them.
+- Pipelines: Digiprise pipeline ids 7, 8 and 9 map to Commercial, VVP and Japan; "S" maps to Commercial; "Partner Pursuits"
+  has its own pipeline. An unknown pipeline name creates an inactive pipeline for the admin to set up. "stalled" is a flag
+  (no activity for `stalled_days`), never a stage you move to.
+- Weighting: lost, no-opportunity and review stages weigh 0; won weighs 1. Rep factors are keyed by the owner's name.
+  `rep_factor_mode` is set per pipeline. The learned factor is one factor per rep across product lines (not per line),
+  computed nightly from 24 months of closed deals. A weighting setting change reweighs open deals in the background and
+  writes "reweighted" events.
+- Product lines can be added and deactivated, not renamed. Changing a product's line updates the lines that use it.
+- Waterfall scope: open deals due by the period end. Stage moves are netted into "Advanced"; pulled-in close dates are netted
+  into "Slipped". Events from one change are grouped, so start + steps = end exactly.
+- `probability` is no longer a tracked change (it follows weighting). The forecast category set by a stage default writes no
+  event. Approval inbox items use the §5 `crm_inbox` shape (`user_email`, `dedupe_key`); its indexes come with the §5 step.
+- Digiprise push keys use the deal version: `crm:<event>:<deal id>:<version>`.
+- Fixes: a stage edit kept locally now recomputes probability, weighted value and closed date; imports honour the legacy
+  cut-off and `stalled_days` settings; `region()` returns "Not recorded" for countries it does not know (it used to say
+  Europe); analytics by product and product line use line values, with an "Unassigned" bucket instead of an even split.
+
+Real export check (in memory, aggregates only): the import tags 73.5% of deals, and the repair job raises this to 74.9%. The
+job adds 7 products and 9 aliases and leaves 830 deals in the queue (157 have no product named). Deals without lines are
+6.3% of open and won value. 187 deals carry more than one product.

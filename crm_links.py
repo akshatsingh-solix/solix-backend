@@ -1191,11 +1191,14 @@ async def work_repairs() -> None:
                                                                {"$set": {"claimed_at": now_iso()}}, sort=[("created_at", 1)], projection={"_id": 0})
             if not run:
                 return
+            products = run.get("kind") == "products"
+            if products:
+                import crm_deals
             if run["status"] == "queued":
-                await run_repair(run)
+                await (crm_deals.run_product_repair(run) if products else run_repair(run))
             else:
                 await db.crm_repair_runs.update_one({"id": run["id"]}, {"$set": {"status": "undoing"}})
-                await run_undo(run)
+                await (crm_deals.run_product_undo(run) if products else run_undo(run))
 
 
 def kick_repairs() -> None:
@@ -2020,9 +2023,13 @@ async def start_repair(body: RepairIn, user: dict = Depends(get_current_admin)):
 @router.get("/repair/runs")
 async def repair_runs(user: dict = Depends(get_current_admin)):
     runs = await _db().crm_repair_runs.find({}, {"_id": 0}).sort("created_at", -1).to_list(50)
-    latest_applied = next((r["id"] for r in runs if not r.get("dry_run") and r.get("status") in ("done", "failed")), None)
+    latest = {}  # per kind (links, products): only the newest applied run can be undone
     for r in runs:
-        r["can_undo"] = r["id"] == latest_applied
+        r.setdefault("kind", "links")
+        if not r.get("dry_run") and r.get("status") in ("done", "failed"):
+            latest.setdefault(r["kind"], r["id"])
+    for r in runs:
+        r["can_undo"] = latest.get(r["kind"]) == r["id"]
     return {"runs": runs}
 
 
@@ -2043,8 +2050,9 @@ async def undo_repair(run_id: str, user: dict = Depends(get_current_admin)):
         raise HTTPException(status_code=404, detail="Run not found")
     if r.get("status") not in ("done", "failed"):
         raise HTTPException(status_code=409, detail="Only a finished run can be undone")
-    later = await db.crm_repair_runs.find_one({"dry_run": False, "status": {"$in": ["done", "failed", "running", "queued"]}, "created_at": {"$gt": r["created_at"]}},
-                                              {"_id": 1})
+    same_kind = {"kind": "products"} if r.get("kind") == "products" else {"kind": {"$ne": "products"}}
+    later = await db.crm_repair_runs.find_one({"dry_run": False, "status": {"$in": ["done", "failed", "running", "queued"]}, "created_at": {"$gt": r["created_at"]},
+                                               **same_kind}, {"_id": 1})
     if later:
         raise HTTPException(status_code=409, detail="Undo the newer run first")
     await db.crm_repair_runs.update_one({"id": run_id}, {"$set": {"status": "undo_queued", "undo_by": user.get("email")}})

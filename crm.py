@@ -86,6 +86,8 @@ async def ensure_indexes() -> None:
     import crm_links
     await asyncio.gather(_relax_unique(db.crm_companies, "match_key_1"), _relax_unique(db.crm_contacts, "match_key_1"))
     await crm_links.ensure_indexes()
+    import crm_deals
+    await crm_deals.ensure_indexes()
     await asyncio.gather(
         db.crm_deals.create_index("id", unique=True), db.crm_deals.create_index("match_key"), db.crm_deals.create_index("external_id", sparse=True),
         db.crm_deals.create_index("company_id"), db.crm_deals.create_index([("stage_group", 1), ("close_date", 1)]), db.crm_deals.create_index("owner"),
@@ -117,6 +119,8 @@ DEFAULT_SETTINGS = {
     "scopes": {"admin": "all", "viewer": "all", "sales": "own", "editor": "all", "compliance": "all"},
     "manager_scope": "team",      # a sales user marked Manager sees their team's deals
     "free_mail_extra": [],        # more free-mail domains (beyond crm_model.FREE_MAIL) that never link a person to an account
+    "fx_rates": {},               # currency -> USD per unit, over crm_lines.DEFAULT_FX (lines convert at the time they change)
+    "approval_discount_pct": 15,  # a line discount above this needs the rep's manager's approval
 }
 
 
@@ -126,6 +130,8 @@ async def settings() -> dict:
         out = {**DEFAULT_SETTINGS, **{k: v for k, v in doc.items() if k in DEFAULT_SETTINGS}}
         out["mapping"] = {**DEFAULT_SETTINGS["mapping"], **(doc.get("mapping") or {})}
         out["scopes"] = {**DEFAULT_SETTINGS["scopes"], **(doc.get("scopes") or {})}
+        import crm_lines
+        out["fx_rates"] = {**crm_lines.DEFAULT_FX, **(doc.get("fx_rates") or {})}
         return out
     return await cache.memo("crm_settings", "s", 30, load)
 
@@ -175,7 +181,7 @@ ORIGIN = {"csv": "digiprise_csv", "api": "digiprise_api", "webhook": "digiprise_
 
 
 _SKIP_EXTRA = {"deal": 80, "company": 10, "contact": 8}
-_LOCAL_FIELDS = ("stage", "amount", "close_date", "owner", "next_step", "probability")
+_LOCAL_FIELDS = ("stage", "amount", "close_date", "owner", "next_step", "forecast_category")
 
 
 def _keep_local(existing: dict, new: dict) -> dict:
@@ -192,6 +198,14 @@ def _keep_local(existing: dict, new: dict) -> dict:
             if f == "stage":
                 st = cm.STAGE_BY_KEY.get(edit.get("value")) or cm.stage_of(edit.get("value"))
                 new.update({"stage_label": st["label"], "stage_group": st["group"], "stage_order": st["order"], "phase": st["phase"]})
+                # The day it closed follows the kept stage (probability and weighted value follow in crm_deals.derive).
+                if st["group"] in ("won", "lost", "no_opp"):
+                    new["closed_on"] = existing.get("closed_on") if existing.get("stage") == st["key"] and existing.get("closed_on") \
+                        else (edit.get("at") or "")[:10] or new.get("closed_on")
+                else:
+                    new["closed_on"] = None
+                new["overdue"] = bool(st["group"] == "open" and new.get("close_date") and new["close_date"] < (edit.get("at") or "")[:10])
+                new["stalled"] = False if st["group"] != "open" else new.get("stalled")
     return kept
 
 
@@ -244,6 +258,8 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
     sync_at = now_iso()
     import crm_links
     resolver = crm_links.Resolver(obj, source)
+    import crm_deals
+    ctx = await crm_deals.context() if obj == "deal" else None
 
     async def flush():
         if not batch:
@@ -282,7 +298,9 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                 if obj == "deal":
                     kept = _keep_local(old, doc)
                     doc["local_edits"] = kept
+                    crm_deals.derive(doc, ctx, prev=old)
                     for ev in cm.diff_deal(old, doc):
+                        crm_deals.with_amounts(ev, old, doc)
                         at = doc.get("entered_stage_date") if ev["field"] == "stage" and (doc.get("entered_stage_date") or "") >= (old.get("synced_at") or "")[:10] else today
                         if ev["kind"] in ("won", "lost", "no_opp") and doc.get("closed_on"):
                             at = max(doc["closed_on"], (old.get("synced_at") or "")[:10]) if doc["closed_on"] >= (old.get("synced_at") or "")[:10] else today
@@ -314,6 +332,8 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                 doc["id"] = t["id"]
                 doc["origin"] = ORIGIN.get(source, "digiprise_csv")
                 doc["first_seen_at"] = sync_at
+                if obj == "deal":
+                    crm_deals.derive(doc, ctx)
                 counts["added"] += 1
                 pending[t["id"]] = doc
         for rid, doc in pending.items():
@@ -322,6 +342,8 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
                 events.extend(derived_events(doc, source, import_id, sync_at))
         if ops_:
             await coll.bulk_write(ops_, ordered=False)
+        if ctx:
+            await ctx.save_new_pipelines()
         await resolver.commit()
         if events:
             await _db().crm_deal_events.insert_many(events)
@@ -345,7 +367,7 @@ async def ingest(obj: str, rows: AsyncIterator[dict] | Iterable[dict], *, source
             mapping = cm.build_mapping(obj, sorted(headers), cfg["mapping"].get(obj))
         try:
             base, extra = cm.read_row(obj, row, mapping, keep_extra=_SKIP_EXTRA[obj])
-            n = cm.NORMALISERS[obj](base, today=today, aliases=aliases)
+            n = cm.NORMALISERS[obj](base, today=today, aliases=aliases, legacy_before=cfg.get("legacy_before"), stalled_days=cfg.get("stalled_days"))
         except Exception as exc:  # one bad row never stops an import
             counts["failed"] += 1
             if counts["failed"] <= 5:
@@ -394,7 +416,7 @@ def derived_events(d: dict, source: str, import_id: Optional[str], sync_at: str)
     base = {"deal_id": d["id"], "detected_at": sync_at, "source": "derived", "import_id": import_id}
     out = []
     if d.get("created_date"):
-        out.append({"id": _id(), **base, "at": d["created_date"], "kind": "created", "field": None, "to": d.get("amount")})
+        out.append({"id": _id(), **base, "at": d["created_date"], "kind": "created", "field": None, "to": d.get("amount"), "amount_after": d.get("amount")})
     g = d.get("stage_group")
     if g in ("won", "lost", "no_opp") and d.get("closed_on"):
         out.append({"id": _id(), **base, "at": d["closed_on"], "kind": g, "field": "stage", "to": d.get("stage"), "to_label": d.get("stage_label")})
@@ -716,12 +738,14 @@ def apply_filters(deals: List[dict], f: Filters) -> List[dict]:
     def ok(d: dict) -> bool:
         if f.owner and (d.get("owner") or "Not recorded") not in f.owner:
             return False
-        if f.product and not (set(d.get("products") or ["Not recorded"]) & set(f.product)):
+        if f.product and not (set((d.get("products") or []) + (d.get("line_products") or [])) or {"Not recorded"}) & set(f.product):
             return False
-        if f.family and not (set(d.get("product_families") or ["Not recorded"]) & set(f.family)):
+        if f.family and not (set(d.get("product_families") or ["Not recorded"]) | ({"Unassigned"} if not d.get("lines") else set())) & set(f.family):
+            return False
+        if f.pipeline and not {d.get("pipeline") or "Not recorded", d.get("pipeline_key") or "commercial"} & set(f.pipeline):
             return False
         for key, vals in (("region", f.region), ("country", f.country), ("deal_type", f.deal_type), ("stage", f.stage), ("stage_group", f.stage_group),
-                          ("pipeline", f.pipeline), ("source", f.source), ("team", f.team), ("quality", f.quality)):
+                          ("source", f.source), ("team", f.team), ("quality", f.quality)):
             if vals and (d.get(key) or "Not recorded") not in vals:
                 return False
         if f.legacy is not None and bool(d.get("legacy")) != f.legacy:
@@ -833,9 +857,30 @@ def _group_values(d: dict, group: str, basis: str) -> List[Tuple[str, float]]:
         k = _period_key(d.get(basis), group)
         return [(k or "No date", 1.0)]
     if group in ("product", "family"):
-        vals = d.get("products" if group == "product" else "product_families") or ["Not recorded"]
-        return [(v, 1 / len(vals)) for v in vals]
+        return [(k, 1.0) for k, _ in _line_parts(d, group)]
     return [(str(d.get(group) or "Not recorded"), 1.0)]
+
+
+def _line_parts(d: dict, group: str) -> List[Tuple[str, dict]]:
+    """A deal cut into its product lines, each part carrying that line's value and weighted value (never an even split).
+    A deal without lines is one part, "Unassigned"."""
+    lines = d.get("lines") or []
+    if not lines:
+        return [("Unassigned", d)]
+    amt = d.get("amount") or 0
+    weights = {w.get("line_id"): w.get("weighted") for w in (d.get("weighting") or {}).get("lines") or []}
+    parts: Dict[str, dict] = {}
+    for x in lines:
+        k = (x.get("family") or "Other") if group == "family" else (x.get("product") or "Other")
+        share = ((x.get("value_usd") or 0) / amt) if amt else 1 / len(lines)
+        p = parts.get(k)
+        if not p:
+            parts[k] = {**d, "amount": x.get("value_usd") or 0, "weighted_amount": weights.get(x.get("id")) or 0, "arr": (d.get("arr") or 0) * share}
+        else:
+            p["amount"] += x.get("value_usd") or 0
+            p["weighted_amount"] += weights.get(x.get("id")) or 0
+            p["arr"] += (d.get("arr") or 0) * share
+    return list(parts.items())
 
 
 def in_period(d: dict, basis: str, start: Optional[str], end: Optional[str]) -> bool:
@@ -847,15 +892,23 @@ def in_period(d: dict, basis: str, start: Optional[str], end: Optional[str]) -> 
     return (not start or v >= start) and (not end or v <= end)
 
 
+def _parts(d: dict, group: str, basis: str) -> List[Tuple[str, dict]]:
+    if group in ("product", "family"):
+        return _line_parts(d, group)
+    return [(k, d) for k, _ in _group_values(d, group, basis)]
+
+
 def group_rows(deals: List[dict], group: str, basis: str, split: Optional[str] = None) -> Dict[Any, dict]:
+    """Measures per group (and split). By product or product line a deal counts once in each line it has, with that
+    line's value."""
     buckets: Dict[Any, List[Tuple[dict, float]]] = defaultdict(list)
     for d in deals:
-        for k, w in _group_values(d, group, basis):
+        for k, part in _parts(d, group, basis):
             if split and split != "none":
-                for k2, w2 in _group_values(d, split, basis):
-                    buckets[(k, k2)].append((d, w * w2))
+                for k2, part2 in _parts(part, split, basis):
+                    buckets[(k, k2)].append((part2, 1.0))
             else:
-                buckets[k].append((d, w))
+                buckets[k].append((part, 1.0))
     return {k: measure(v) for k, v in buckets.items()}
 
 
@@ -940,7 +993,8 @@ async def analytics(user: dict, *, f: Filters, group: str = "owner", split: Opti
         res["compare_total"] = measure([(d, 1.0) for d in deals if in_period(d, basis, *cmp_period)])
         res["compare_period"] = {"start": cmp_period[0], "end": cmp_period[1]}
     if group in ("product", "family") or split in ("product", "family"):
-        res["notes"].append("A deal with several products counts once per product, with its amount split evenly between them.")
+        res["notes"].append("By product line, a deal counts once in each line it has, with that line's value. Deals without product lines "
+                            "show as Unassigned.")
     undated = sum(1 for d in deals if not d.get(basis))
     if (start or end) and undated:
         res["notes"].append(f"{undated} deals have no {DATE_BASES[basis].lower().replace(' in', '')} date and are left out of this period.")
@@ -997,14 +1051,17 @@ async def movement(user: dict, *, f: Filters, start: str, end: str) -> dict:
         rep = d.get("owner") or "Not recorded"
         by_rep[rep][k] += 1
         by_rep[rep][k + "_amount"] += val or 0
-        for p in d.get("product_families") or ["Not recorded"]:
+        import crm_deals
+        for p, share, _line in crm_deals.line_shares(d):
             by_product[p][k] += 1
-            by_product[p][k + "_amount"] += (val or 0) / max(1, len(d.get("product_families") or [1]))
+            by_product[p][k + "_amount"] += (val or 0) * share
         rows.append({**ev, "deal": {k2: d.get(k2) for k2 in ("id", "name", "company_name", "owner", "amount", "stage_label", "stage_group", "close_date",
                                                               "products", "region")}, "label": cm.MOVEMENT_LABELS.get(k, k.replace("_", " ").capitalize())})
     summary = [{"kind": k, "label": cm.MOVEMENT_LABELS.get(k, k), "count": c, "amount": round(kind_amount[k], 2)} for k, c in kinds.most_common()]
     history_from = await _db().crm_deal_events.find_one({"source": {"$ne": "derived"}}, {"_id": 0, "at": 1}, sort=[("at", 1)])
-    return {"period": {"start": start, "end": end}, "waterfall": waterfall, "summary": summary,
+    import crm_deals
+    weighted = await crm_deals.weighted_movement(deals, start, end)
+    return {"period": {"start": start, "end": end}, "waterfall": waterfall, "weighted_waterfall": weighted, "summary": summary,
             "by_rep": [{"rep": r, **{k: round(v, 2) for k, v in c.items()}} for r, c in sorted(by_rep.items(), key=lambda x: -sum(v for k, v in x[1].items() if not k.endswith("_amount")))],
             "by_product": [{"family": p, **{k: round(v, 2) for k, v in c.items()}} for p, c in sorted(by_product.items())],
             "events": rows[:500], "event_count": len(rows),
@@ -1027,7 +1084,6 @@ async def overview(user: dict, f: Filters) -> dict:
     m12 = measure([(d, 1.0) for d in last12])
     amt = lambda ds: round(sum(d.get("amount") or 0 for d in ds), 2)
     closing_q = [d for d in open_ if in_period(d, "close_date", qs, qe)]
-    cfg = await settings()
     kpis = {
         "open_amount": amt(open_), "open_count": len(open_), "weighted_amount": round(sum(d.get("weighted_amount") or 0 for d in open_), 2),
         "won_quarter": amt(won(qs, qe)), "won_quarter_count": len(won(qs, qe)), "won_last_quarter": amt(won(lqs, lqe)),
@@ -1035,7 +1091,7 @@ async def overview(user: dict, f: Filters) -> dict:
         "win_rate_12m": m12["win_rate"], "avg_won_12m": m12["avg_won"], "avg_days_to_close_12m": m12["avg_days_to_close"],
         "closing_this_quarter": amt(closing_q), "closing_this_quarter_count": len(closing_q),
         "overdue_count": sum(1 for d in open_ if d.get("overdue")), "overdue_amount": amt([d for d in open_ if d.get("overdue")]),
-        "stalled_count": sum(1 for d in open_ if d.get("stalled") or (d.get("days_in_stage") or 0) > int(cfg["stalled_days"])),
+        "stalled_count": sum(1 for d in open_ if d.get("stalled")),  # set from Settings > CRM > stalled_days at import and on change
         "no_amount_open": sum(1 for d in open_ if d.get("amount") is None),
         "needs_review_count": sum(1 for d in deals if d.get("stage_group") == "review"),
         "needs_review_amount": amt([d for d in deals if d.get("stage_group") == "review"]),
@@ -1077,8 +1133,13 @@ def _deal_row(d: dict) -> dict:
     keys = ("id", "name", "company_name", "company_id", "owner", "owner_active", "amount", "weighted_amount", "probability", "stage", "stage_label",
             "stage_group", "phase", "close_date", "created_date", "closed_on", "products", "product_families", "region", "country", "deal_type", "pipeline",
             "source", "quality", "gaps", "warnings", "legacy", "overdue", "stalled", "days_in_stage", "forecast_category", "next_step", "currency",
-            "currency_assumed", "local_edits", "health", "team", "license_type", "arr")
-    return {k: d.get(k) for k in keys}
+            "currency_assumed", "local_edits", "health", "team", "license_type", "arr", "pipeline_key", "amount_source", "product_review",
+            "needs_lines", "line_products", "version", "primary_contact_id")
+    row = {k: d.get(k) for k in keys}
+    row["line_count"] = len(d.get("lines") or [])
+    row["unconfirmed_lines"] = sum(1 for x in d.get("lines") or [] if not x.get("confirmed"))
+    row["approval"] = (d.get("approval") or {}).get("status")
+    return row
 
 
 # --- Data quality --------------------------------------------------------------------------------------------------
@@ -1403,6 +1464,8 @@ async def get_meta(user: dict = Depends(get_current_admin)):
     counts = {o: await db[COLL[o]].estimated_document_count() for o in cm.OBJECTS}
     import permissions
     lvl = (await permissions.effective(user)).get("crm", "none")
+    import crm_deals
+    ctx = await crm_deals.context()
     return {"owners": vals("owner"), "products": sorted({p for d in deals for p in d.get("products") or []}),
             "families": sorted({p for d in deals for p in d.get("product_families") or []}), "regions": vals("region"), "countries": vals("country"),
             "deal_types": vals("deal_type"), "stages": [s for _, s in sorted({(d.get("stage_order") or 0, d.get("stage_label")) for d in deals})],
@@ -1410,7 +1473,9 @@ async def get_meta(user: dict = Depends(get_current_admin)):
             "measures": MEASURES, "money_measures": sorted(MONEY_MEASURES), "groups": GROUPS, "date_bases": DATE_BASES, "counts": counts,
             "imports": last, "scope": await scope_for(user), "level": lvl, "today": _today(),
             "years": sorted({(d.get("created_date") or "")[:4] for d in deals if d.get("created_date")}),
-            "movement_labels": cm.MOVEMENT_LABELS}
+            "movement_labels": cm.MOVEMENT_LABELS, "product_lines": [f["name"] for f in ctx.families if f["active"]] + ["Unassigned"],
+            "pipeline_list": [{"key": p["key"], "name": p["name"], "active": p.get("active", True)} for p in ctx.pipelines.values()],
+            "forecast_categories": cm.FORECAST_CATEGORIES}
 
 
 @router.get("/overview")
@@ -1456,107 +1521,21 @@ async def get_deal(deal_id: str, user: dict = Depends(get_current_admin)):
         x.update({"role": r.get("role"), "primary": x["id"] == d.get("primary_contact_id"), "link_id": r.get("id"), "linked_by": r.get("linked_by")})
     contacts.sort(key=lambda x: (not x["primary"], (d.get("contact_ids") or []).index(x["id"]) if x["id"] in (d.get("contact_ids") or []) else 99))
     organization = await db.crm_organizations.find_one({"id": company["organization_id"]}, {"_id": 0}) if (company or {}).get("organization_id") else None
+    import crm_deals
+    ctx = await crm_deals.context()
+    pl = ctx.pipelines.get(d.get("pipeline_key") or "commercial") or {}
+    pipeline = {k: pl.get(k) for k in ("key", "name", "require_lines_from", "open_cap", "rep_factor_mode")}
+    stages = [{**s, "probability": s.get("pct")} for s in pl.get("stages") or []] or [s for s in cm.STAGES if s["key"] != "unknown"]
     labels = {f["key"]: f["label"] for f in cm.FIELDS["deal"]}
     details = [{"key": k, "label": labels[k], "value": d.get(k)} for k in labels
                if d.get(k) not in (None, "", []) and k not in ("name", "external_id") and not k.endswith("_raw")]
     return {"deal": d, "events": events, "company": company, "contacts": contacts, "details": details, "links": links, "organization": organization,
-            "radar_company_id": (company or {}).get("radar_company_id"), "stages": [s for s in cm.STAGES if s["key"] != "unknown"]}
+            "radar_company_id": (company or {}).get("radar_company_id"), "stages": stages, "pipeline": pipeline,
+            "needs_lines": crm_deals.needs_lines(d, ctx), "forecast_categories": cm.FORECAST_CATEGORIES}
 
 
-class DealIn(BaseModel):
-    name: Optional[str] = Field(default=None, max_length=300)
-    company_name: Optional[str] = Field(default=None, max_length=300)
-    stage: Optional[str] = Field(default=None, max_length=60)
-    amount: Optional[float] = Field(default=None, ge=0, le=1e11)
-    close_date: Optional[str] = Field(default=None, max_length=10)
-    owner: Optional[str] = Field(default=None, max_length=120)
-    next_step: Optional[str] = Field(default=None, max_length=2000)
-    products: Optional[List[str]] = None
-    deal_type_raw: Optional[str] = Field(default=None, max_length=80)
-    region_raw: Optional[str] = Field(default=None, max_length=80)
-    note: Optional[str] = Field(default=None, max_length=4000)
-
-
-async def _push(event: str, d: dict) -> None:
-    import ops
-    await ops.digiprise(event, {"deal_id": d.get("external_id"), "markhub_id": d["id"], "name": d.get("name"), "company": d.get("company_name"),
-                                "stage": d.get("stage_label"), "amount": d.get("amount"), "close_date": d.get("close_date"), "owner": d.get("owner"),
-                                "next_step": d.get("next_step"), "products": d.get("products")}, key=f"crm:{event}:{d['id']}:{now_iso()[:16]}")
-
-
-@router.patch("/deals/{deal_id}", dependencies=[can_work])
-async def patch_deal(deal_id: str, body: DealIn, user: dict = Depends(get_current_admin)):
-    db = _db()
-    d = await db.crm_deals.find_one({"id": deal_id}, {"_id": 0})
-    if not d or not _in_scope(d, await scope_for(user)):
-        raise HTTPException(status_code=404, detail="Deal not found")
-    sets: dict = {}
-    if body.close_date is not None and body.close_date and not cm.parse_date(body.close_date):
-        raise HTTPException(status_code=422, detail="Close date must be YYYY-MM-DD")
-    new = dict(d)
-    for f in ("amount", "close_date", "owner", "next_step"):
-        v = getattr(body, f)
-        if v is not None:
-            new[f] = v or None
-    if body.stage:
-        st = cm.STAGE_BY_KEY.get(body.stage)
-        if not st:
-            raise HTTPException(status_code=422, detail="Unknown stage")
-        new.update({"stage": st["key"], "stage_label": st["label"], "stage_group": st["group"], "stage_order": st["order"], "phase": st["phase"],
-                    "entered_stage_date": _today() if st["key"] != d.get("stage") else d.get("entered_stage_date")})
-        if st["group"] in ("won", "lost", "no_opp") and d.get("stage_group") == "open":
-            new["closed_on"] = _today()
-        elif st["group"] == "open":
-            new["closed_on"] = None
-        if st["group"] != "open":
-            new["probability"] = 1.0 if st["group"] == "won" else 0.0
-        elif d.get("stage_group") != "open" or not d.get("probability"):
-            new["probability"] = st["probability"]
-    if new.get("amount") is not None:
-        new["weighted_amount"] = round(new["amount"] * (new.get("probability") or 0), 2)
-    events = cm.diff_deal(d, new)
-    local = dict(d.get("local_edits") or {})
-    for ev in events:
-        if ev["field"] in _LOCAL_FIELDS:
-            local[ev["field"]] = {"value": new.get(ev["field"]), "at": now_iso(), "by": user["email"]}
-    if body.next_step is not None and body.next_step != d.get("next_step"):
-        local["next_step"] = {"value": body.next_step, "at": now_iso(), "by": user["email"]}
-    sets = {k: new[k] for k in new if new.get(k) != d.get(k)}
-    sets["local_edits"] = local
-    sets["overdue"] = bool(new.get("stage_group") == "open" and new.get("close_date") and new["close_date"] < _today())
-    rows = [{"id": _id(), "deal_id": deal_id, "at": _today(), "detected_at": now_iso(), "source": "markhub", "by": user["email"], **ev} for ev in events]
-    if body.note:
-        rows.append({"id": _id(), "deal_id": deal_id, "at": _today(), "detected_at": now_iso(), "source": "markhub", "by": user["email"], "kind": "note",
-                     "field": None, "note": body.note})
-        sets["notes_markhub"] = [*(d.get("notes_markhub") or []), {"at": now_iso(), "by": user["email"], "text": body.note}][-50:]
-    await db.crm_deals.update_one({"id": deal_id}, {"$set": sets})
-    if rows:
-        await db.crm_deal_events.insert_many(rows)
-    cache.bump("crm")
-    if events or body.note:
-        await _push("deal.updated", {**d, **sets})
-        await rollup_companies()
-        await sync_radar()
-    return await get_deal(deal_id, user)
-
-
-@router.post("/deals", status_code=201, dependencies=[can_work])
-async def create_deal(body: DealIn, user: dict = Depends(get_current_admin)):
-    if not (body.name and body.company_name):
-        raise HTTPException(status_code=422, detail="A deal needs a name and a company")
-    raw = {"name": body.name, "company_name": body.company_name, "stage_raw": (cm.STAGE_BY_KEY.get(body.stage or "qualified") or cm.STAGE_BY_KEY["qualified"])["label"],
-           "amount_raw": body.amount, "close_date": cm.parse_date(body.close_date) if body.close_date else None, "owner_raw": body.owner or user.get("name"),
-           "created_date": _today(), "products_raw": "; ".join(body.products or []), "deal_type_raw": body.deal_type_raw, "region_raw": body.region_raw,
-           "next_step": body.next_step, "pipeline": "S"}
-    n = cm.normalise_deal(raw, aliases=(await settings()).get("owner_aliases"))
-    n.update({"id": _id(), "match_key": f"markhub:{_id()}", "source": "markhub", "origin": "markhub", "in_source": True, "created_by_markhub": user["email"],
-              "first_seen_at": now_iso(), "synced_at": now_iso(), "extra": {}, "fingerprints": cm.fingerprints("deal", n)})
-    await _db().crm_deals.insert_one(dict(n))
-    await _db().crm_deal_events.insert_many(derived_events(n, "markhub", None, now_iso()))
-    cache.bump("crm")
-    await relink()
-    await _push("deal.created", n)
-    return await get_deal(n["id"], user)
+# Writes to deals (create, edit, lines, move, approval) are in crm_deals.py: they recompute lines, weighting and the
+# approval, enforce the product-line mandate and record every change.
 
 
 @router.get("/analytics")
@@ -2011,6 +1990,8 @@ class SettingsIn(BaseModel):
     manager_scope: Optional[Literal["all", "team", "own"]] = None
     mapping: Optional[Dict[str, Dict[str, str]]] = None
     free_mail_extra: Optional[List[str]] = Field(default=None, max_length=500)
+    fx_rates: Optional[Dict[str, float]] = Field(default=None, max_length=200)
+    approval_discount_pct: Optional[float] = Field(default=None, ge=0, le=100)
 
 
 @router.get("/settings")
@@ -2031,8 +2012,16 @@ async def put_settings(body: SettingsIn):
                 raise HTTPException(status_code=422, detail="Unknown object or field in the mapping")
     if "free_mail_extra" in vals:
         vals["free_mail_extra"] = sorted({d for d in (cm.domain_of(x) for x in vals["free_mail_extra"]) if d})
+    if "fx_rates" in vals:
+        fx = {}
+        for k, v in vals["fx_rates"].items():
+            if not re.fullmatch(r"[A-Za-z]{3}", k or "") or not v or v <= 0:
+                raise HTTPException(status_code=422, detail="Exchange rates are a 3-letter currency code and a positive USD rate")
+            fx[k.upper()] = float(v)
+        fx["USD"] = 1.0
+        vals["fx_rates"] = fx
     out = await save_settings(vals)
-    if {"owner_aliases", "legacy_before"} & set(vals):
+    if {"owner_aliases", "legacy_before", "stalled_days"} & set(vals):
         asyncio.create_task(renormalise())
     if {"exclude_open_deals", "exclude_customers", "cooling_off_days", "owner_routing"} & set(vals):
         cache.bump("radar_ctx")
@@ -2054,12 +2043,19 @@ async def renormalise() -> int:
     aliases = cfg.get("owner_aliases") or {}
     n = 0
     ops_ = []
-    async for d in _db().crm_deals.find({}, {"_id": 0, "id": 1, "owner_raw": 1, "account_owner_raw": 1, "created_date": 1, "owner": 1, "legacy": 1}):
-        own, active = cm.owner_name(d.get("owner_raw"), aliases)
-        acc, _ = cm.owner_name(d.get("account_owner_raw"), aliases)
+    stalled_days = int(cfg.get("stalled_days") or cm.STALLED_DAYS)
+    async for d in _db().crm_deals.find({}, {"_id": 0, "id": 1, "owner_raw": 1, "account_owner_raw": 1, "created_date": 1, "owner": 1, "legacy": 1,
+                                             "stage": 1, "stage_group": 1, "days_in_stage": 1, "stalled": 1, "origin": 1}):
+        if d.get("owner_raw") is not None or d.get("origin") != "markhub":
+            own, active = cm.owner_name(d.get("owner_raw"), aliases)
+            acc, _ = cm.owner_name(d.get("account_owner_raw"), aliases)
+        else:  # made in MarkHub: the owner was picked, not typed in Digiprise
+            own, active, acc = d.get("owner"), d.get("owner_active", True), d.get("account_owner")
         legacy = bool(d.get("created_date") and d["created_date"] < cfg["legacy_before"])
-        if own != d.get("owner") or legacy != d.get("legacy"):
-            ops_.append(UpdateOne({"id": d["id"]}, {"$set": {"owner": own, "owner_active": active, "account_owner": acc, "legacy": legacy}}))
+        stalled = d.get("stage") == "stalled" or bool(d.get("stage_group") == "open" and (d.get("days_in_stage") or 0) > stalled_days)
+        if own != d.get("owner") or legacy != bool(d.get("legacy")) or stalled != bool(d.get("stalled")):
+            ops_.append(UpdateOne({"id": d["id"]}, {"$set": {"owner": own, "owner_active": active, "account_owner": acc, "legacy": legacy,
+                                                             "stalled": stalled}}))
             n += 1
     if ops_:
         await _db().crm_deals.bulk_write(ops_, ordered=False)

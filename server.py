@@ -232,6 +232,8 @@ app.include_router(crm_sync.router)  # before crm.router: /crm/connection must n
 app.include_router(crm_sync.public)
 import crm_links  # noqa: E402 - accounts, companies, contacts, links, Needs linking and link repair (before crm.router)
 app.include_router(crm_links.router)
+import crm_deals  # noqa: E402 - deal create and edit, product lines, products, pipelines, weighting, quotas, product repair
+app.include_router(crm_deals.router)
 app.include_router(crm.router)
 import storage  # noqa: E402
 app.include_router(storage.router)
