@@ -189,7 +189,7 @@ async def people_map() -> dict:
             if k not in on_team:
                 out[k] = {**out.get(k, {"name": name, "email": None}), "active": False}
         return out
-    return await cache.memo("crm", "people", 60, load)
+    return await cache.memo("crm", "people", CORE_TTL, load)
 
 
 async def person_by_email(email: Optional[str]) -> Optional[dict]:
@@ -815,8 +815,19 @@ DEAL_FIELDS = {"_id": 0, "extra": 0, "notes": 0, "notes_digiprise": 0, "meddic_m
                "meddic_pain": 0, "meddic_champion": 0, "meddic_details": 0, "use_case": 0, "source_systems": 0, "decision_makers": 0}
 
 
+# The deals, people and placeholder accounts every CRM page reads. Every CRM change bumps the "crm" cache, which
+# drops them at once, so a long life never shows stale data; it only stops a full reload of every deal each minute,
+# which on a tenth of a CPU held every other request up.
+CORE_TTL = float(os.environ.get("CRM_CORE_TTL_SECONDS", "900"))
+
+
+async def warm() -> None:
+    """Load the shared CRM data if it isn't cached (called by the keep-awake loop)."""
+    await asyncio.gather(_deals_all(), people_map(), placeholders())
+
+
 async def _deals_all() -> List[dict]:
-    return await cache.memo("crm", "deals", 60, lambda: _db().crm_deals.find({"in_source": {"$ne": False}}, DEAL_FIELDS).to_list(None))
+    return await cache.memo("crm", "deals", CORE_TTL, lambda: _db().crm_deals.find({"in_source": {"$ne": False}}, DEAL_FIELDS).to_list(None))
 
 
 async def scope_for(user: dict) -> dict:
@@ -953,7 +964,7 @@ async def placeholders() -> set:
     async def load():
         return {c["id"] async for c in _db().crm_companies.find({"$or": [{"placeholder": True}, {"created_from": "deal"}], "merged_into": {"$exists": False}},
                                                                  {"_id": 0, "id": 1})}
-    return await cache.memo("crm", "placeholders", 60, load)
+    return await cache.memo("crm", "placeholders", CORE_TTL, load)
 
 
 async def _events_between(ids: List[str], start: str, end: str) -> List[dict]:
@@ -1505,7 +1516,8 @@ async def get_meta(user: dict = Depends(get_current_admin)):
 
 @router.get("/overview")
 async def get_overview(user: dict = Depends(get_current_admin), f: Filters = Depends(_filter_params)):
-    return await overview(user, f)
+    import crm_view
+    return await crm_view.cached(user, 'overview', {'f': f}, lambda: overview(user, f))
 
 
 @router.get("/deals")
@@ -1576,6 +1588,12 @@ async def get_analytics(user: dict = Depends(get_current_admin), f: Filters = De
 @router.get("/movement")
 async def get_movement(user: dict = Depends(get_current_admin), f: Filters = Depends(_filter_params), preset: Optional[str] = "last_30_days",
                        start: Optional[str] = None, end: Optional[str] = None):
+    import crm_view
+    return await crm_view.cached(user, 'movement', {'f': f, 'preset': preset, 'start': start, 'end': end}, lambda: _get_movement_compute(user=user, f=f, preset=preset, start=start, end=end))
+
+
+async def _get_movement_compute(user: dict = Depends(get_current_admin), f: Filters = Depends(_filter_params), preset: Optional[str] = "last_30_days",
+                       start: Optional[str] = None, end: Optional[str] = None):
     s, e = _period(preset, start, end)
     if not (s and e):
         raise HTTPException(status_code=422, detail="Pick a period")
@@ -1584,11 +1602,18 @@ async def get_movement(user: dict = Depends(get_current_admin), f: Filters = Dep
 
 @router.get("/quality")
 async def get_quality(user: dict = Depends(get_current_admin)):
-    return await quality_report(user)
+    import crm_view
+    return await crm_view.cached(user, 'quality', {}, lambda: quality_report(user))
 
 
 @router.get("/companies")
 async def list_companies(user: dict = Depends(get_current_admin), q: Optional[str] = None, owner: Optional[str] = None, country: Optional[str] = None,
+                         status: Optional[str] = None, sort: str = "-open_amount", page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=200)):
+    import crm_view
+    return await crm_view.cached(user, 'companies', {'q': q, 'owner': owner, 'country': country, 'status': status, 'sort': sort, 'page': page, 'per_page': per_page}, lambda: _list_companies_compute(user=user, q=q, owner=owner, country=country, status=status, sort=sort, page=page, per_page=per_page))
+
+
+async def _list_companies_compute(user: dict = Depends(get_current_admin), q: Optional[str] = None, owner: Optional[str] = None, country: Optional[str] = None,
                          status: Optional[str] = None, sort: str = "-open_amount", page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=200)):
     sc = await scope_for(user)
     query: dict = {"in_source": {"$ne": False}}
@@ -1666,6 +1691,12 @@ async def get_company(company_id: str, user: dict = Depends(get_current_admin)):
 
 @router.get("/contacts")
 async def list_contacts(user: dict = Depends(get_current_admin), q: Optional[str] = None, owner: Optional[str] = None, company_id: Optional[str] = None,
+                        lifecycle: Optional[str] = None, country: Optional[str] = None, page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=200)):
+    import crm_view
+    return await crm_view.cached(user, 'contacts', {'q': q, 'owner': owner, 'company_id': company_id, 'lifecycle': lifecycle, 'country': country, 'page': page, 'per_page': per_page}, lambda: _list_contacts_compute(user=user, q=q, owner=owner, company_id=company_id, lifecycle=lifecycle, country=country, page=page, per_page=per_page))
+
+
+async def _list_contacts_compute(user: dict = Depends(get_current_admin), q: Optional[str] = None, owner: Optional[str] = None, company_id: Optional[str] = None,
                         lifecycle: Optional[str] = None, country: Optional[str] = None, page: int = Query(1, ge=1), per_page: int = Query(50, ge=1, le=200)):
     sc = await scope_for(user)
     query: dict = {"deleted": {"$ne": True}}

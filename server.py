@@ -315,6 +315,8 @@ app.include_router(core.router)
 # browser can always read what they send instead of reporting a bare "Network Error".
 import resilience  # noqa: E402
 app.add_middleware(resilience.JSONErrors)
+import crm_view  # noqa: E402 - computed CRM pages are cached; a CRM write drops them
+app.add_middleware(crm_view.InvalidateOnWrite)
 app.add_middleware(resilience.Idempotency)
 
 # Compress JSON/CSV responses; tiny responses aren't worth the CPU.
@@ -511,6 +513,39 @@ async def on_startup():
             asyncio.create_task(site_knowledge.loop())
         # Outbox, outbound sender, watchdog and the Radar's daily run (Radar + EchoLocate).
         ops.start_background()
+        if keep_awake_url():
+            asyncio.create_task(_keep_awake_loop())
+
+
+def keep_awake_url() -> Optional[str]:
+    """The public address to ping so the host never puts this service to sleep, or None. Render's free plan stops a
+    service after ~15 minutes with no traffic and the next person waits up to a minute; a GitHub schedule can't prevent
+    that (GitHub runs "every 10 minutes" schedules hours apart). On Render (RENDER is set) with PUBLIC_API_URL, unless
+    KEEP_AWAKE=0. One always-on free service fits inside the free plan's 750 instance hours a month."""
+    if os.environ.get("KEEP_AWAKE", "").strip() == "0":
+        return None
+    base = (os.environ.get("PUBLIC_API_URL") or "").strip().rstrip("/")
+    if not base or not (os.environ.get("RENDER") or os.environ.get("KEEP_AWAKE") == "1"):
+        return None
+    return f"{base}/api/"
+
+
+async def _keep_awake_loop():
+    """Ping our own public address (through the host's router, which is what counts as traffic) every few minutes."""
+    import httpx
+    url = keep_awake_url()
+    every = max(60.0, float(os.environ.get("KEEP_AWAKE_SECONDS", "540")))  # 9 minutes: well inside the ~15-minute idle limit
+    while True:
+        await asyncio.sleep(every)
+        try:
+            async with httpx.AsyncClient(timeout=30) as c:
+                await c.get(url, headers={"User-Agent": "markhub-keep-awake"})
+        except Exception as exc:  # noqa: BLE001 - a missed ping is harmless; the next one follows
+            logger.info("keep-awake ping failed: %s", exc)
+        try:  # and the CRM's shared data stays loaded, so the first page after a quiet spell doesn't reload it
+            await crm.warm()
+        except Exception:  # noqa: BLE001
+            logger.exception("CRM warm-up failed")
 
 
 async def _rescore_loop():

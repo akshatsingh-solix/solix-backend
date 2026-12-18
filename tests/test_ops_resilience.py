@@ -170,3 +170,16 @@ def test_a_start_up_step_over_its_time_is_stopped_and_start_up_goes_on(monkeypat
         assert loop.run_until_complete(server._step("quick", asyncio.sleep(0, result="ok"))) == "ok"
     finally:
         loop.close()
+
+
+def test_keep_awake_only_on_the_host_with_a_public_address(monkeypatch):
+    import server
+    for k in ("KEEP_AWAKE", "RENDER", "PUBLIC_API_URL"):
+        monkeypatch.delenv(k, raising=False)
+    assert server.keep_awake_url() is None
+    monkeypatch.setenv("PUBLIC_API_URL", "https://api.example.com/")
+    assert server.keep_awake_url() is None  # not on Render: nothing to keep awake
+    monkeypatch.setenv("RENDER", "true")
+    assert server.keep_awake_url() == "https://api.example.com/api/"
+    monkeypatch.setenv("KEEP_AWAKE", "0")
+    assert server.keep_awake_url() is None
