@@ -1376,6 +1376,10 @@ async def org_visible(o: Optional[dict], user: dict, sc: Optional[dict] = None) 
     sc = sc or await _scope(user)
     if sc["scope"] == "all":
         return True
+    # A rep's own company, even before it has an account they own (they need it to add the first one).
+    if cm.name_key(o.get("owner")) in {cm.name_key(n) for n in sc["owners"]} or \
+            (o.get("created_by") and o["created_by"].lower() == (user.get("email") or "").lower()):
+        return True
     for a in await _db().crm_companies.find({"organization_id": o["id"]}, {"_id": 0, "id": 1, "owner": 1}).to_list(200):
         if await company_visible(a, user, sc):
             return True

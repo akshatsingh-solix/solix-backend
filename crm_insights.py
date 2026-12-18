@@ -406,7 +406,7 @@ async def home(user: dict, persona: Optional[str] = None, period: Optional[str] 
         out["bookings_by_family"] = sorted(({"family": k, "won": v["won_amount"], "count": v["won_count"]} for k, v in fam.items()), key=lambda r: -r["won"])
         out["bookings_by_region"] = sorted(({"region": k, "won": v["won_amount"], "count": v["won_count"]} for k, v in reg.items()), key=lambda r: -r["won"])
         import crm_deals
-        out["movement"] = await crm_deals.weighted_movement(deals, s, min(e, today))
+        out["movement"] = await crm_deals.weighted_movement(deals, s, e)  # the whole period, like the forecast and /movement
         top = sorted(open_all, key=lambda d: -(d.get("amount") or 0))[:10]
         sig = await _signals_by_deal([d["id"] for d in top])
         out["top_deals"] = [deal_card(d, sig) for d in top]
