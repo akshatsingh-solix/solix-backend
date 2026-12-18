@@ -257,21 +257,15 @@ def _owner_active(owner: Optional[str], people: dict, fallback: bool = True) -> 
 
 
 async def _manager_email(owner: Optional[str]) -> Optional[str]:
+    """The owner's manager, from the editable roster's reporting lines (crm.people_map)."""
     import crm
-    people = await crm.people_map()
-    p = crm.person_for(owner, people) or {}
-    m = crm.person_for(p.get("reports_to"), people) if p.get("reports_to") else None
-    return (m or {}).get("email")
+    return ((await crm.manager_of(owner)) or {}).get("email")
 
 
 async def notify(user_email: Optional[str], kind: str, title: str, body: str, deal: dict) -> None:
-    """One row in the CRM inbox (spec §5), at most one per person, kind and deal a day."""
-    if not user_email:
-        return
-    key = f"{kind}:{deal['id']}:{_today()}"
-    doc = {"id": _id(), "user_email": user_email.lower(), "kind": kind, "title": title[:200], "body": body[:500], "link": f"/admin/crm/deals/{deal['id']}",
-           "entity": {"obj": "deal", "id": deal["id"]}, "at": now_iso(), "dedupe_key": key}
-    await _db().crm_inbox.update_one({"user_email": doc["user_email"], "dedupe_key": key}, {"$setOnInsert": doc}, upsert=True)
+    """One row in the CRM inbox (spec §5, crm_work.notify): at most one per person, kind and deal a day."""
+    import crm_work
+    await crm_work.notify(user_email, kind, title, body, entity={"obj": "deal", "id": deal["id"]})
 
 
 # --- The one way a person changes a deal --------------------------------------------------------------------------------
@@ -356,9 +350,15 @@ async def save_deal(old: dict, new: dict, user: dict, ctx: Ctx, *, stage_changed
              **{k: v for k, v in (dict(ev) if ev.get("kind") == "note" else with_amounts(dict(ev), old, new)).items() if v is not None}}
             for ev in events]
     if rows:
-        await _db().crm_deal_events.insert_many(rows)
+        await _db().crm_deal_events.insert_many([dict(r) for r in rows])
     await ctx.save_new_pipelines()
     cache.bump("crm")
+    import crm_work
+    for r in rows:  # notes live on the timeline (crm_activities); the event stays in the deal's history
+        if r.get("kind") == "note" and r.get("text"):
+            await crm_work.log_activity("note", r["text"], user, deal_id=old["id"], company_id=new.get("company_id"), aid=f"note:{r['id']}")
+    if source == "markhub":
+        await crm_work.after_deal_change(old, new, rows, user)
     if diffs or lines_changed:
         await _push("deal.updated", new)
     if any(ev["field"] in ("stage", "amount", "owner", "lines") for ev in diffs):
@@ -571,7 +571,12 @@ async def create_deal(body: DealCreate, user: dict = Depends(get_current_admin))
         evs.append({"id": _id(), "deal_id": did, "at": _today(), "detected_at": now_iso(), "source": "markhub", "by": user.get("email"), "kind": "note",
                     "field": None, "text": body.note})
     if evs:
-        await _db().crm_deal_events.insert_many(evs)
+        await _db().crm_deal_events.insert_many([dict(e) for e in evs])
+    import crm_work
+    for ev in evs:
+        if ev.get("kind") == "note" and ev.get("text"):
+            await crm_work.log_activity("note", ev["text"], user, deal_id=did, company_id=account["id"], aid=f"note:{ev['id']}")
+    await crm_work.after_deal_change(None, doc, evs, user)
     if n.get("approval"):
         await notify(n["approval"].get("approver"), "approval_requested", f"Approval needed: {n['name']}",
                      f"{user.get('name') or user.get('email')} asks to approve a {md:g}% discount.", n)

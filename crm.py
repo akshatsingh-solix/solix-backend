@@ -35,7 +35,7 @@ import tempfile
 import uuid
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, AsyncIterator, Dict, Iterable, List, Literal, Optional, Tuple
+from typing import AsyncIterator, Dict, Iterable, List, Literal, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
@@ -88,6 +88,10 @@ async def ensure_indexes() -> None:
     await crm_links.ensure_indexes()
     import crm_deals
     await crm_deals.ensure_indexes()
+    import crm_insights
+    import crm_work
+    await crm_work.ensure_indexes()
+    await crm_insights.ensure_indexes()
     await asyncio.gather(
         db.crm_deals.create_index("id", unique=True), db.crm_deals.create_index("match_key"), db.crm_deals.create_index("external_id", sparse=True),
         db.crm_deals.create_index("company_id"), db.crm_deals.create_index([("stage_group", 1), ("close_date", 1)]), db.crm_deals.create_index("owner"),
@@ -121,6 +125,7 @@ DEFAULT_SETTINGS = {
     "free_mail_extra": [],        # more free-mail domains (beyond crm_model.FREE_MAIL) that never link a person to an account
     "fx_rates": {},               # currency -> USD per unit, over crm_lines.DEFAULT_FX (lines convert at the time they change)
     "approval_discount_pct": 15,  # a line discount above this needs the rep's manager's approval
+    "no_touch_days": 14,          # signal: an open deal with nothing logged for this many days
 }
 
 
@@ -147,28 +152,54 @@ async def save_settings(values: dict) -> dict:
 # --- Sales people: Digiprise owner names -> MarkHub people ------------------------------------------------------------
 
 async def people_map() -> dict:
-    """name key -> {name, email, active, reports_to}. From Settings > Sales people, the roster and former people."""
+    """name key -> {name, email, active, reports_to, role}. The editable territory roster (Settings > Sales people, which
+    also holds reporting lines) and the sales team, then the people who left or were handed over: they are never active,
+    even when the atlas still lists them, unless they are back on the team."""
     async def load():
         import radar_model as rm
         import radar_service as rs
         out: dict = {}
-        for p in rm.ROSTER:
+        terr = await rs.territories()
+        for p in terr.get("roster") or rm.ROSTER:
+            if not p.get("name"):
+                continue
             out[cm.name_key(p["name"])] = {"name": p["name"], "email": rm.rep_email_guess(p["name"]), "active": True, "reports_to": p.get("reports_to"),
                                            "role": p.get("role")}
+        team = await _db().settings.find_one({"key": "team"}, {"_id": 0, "members": 1, "former": 1}) or {}
+        on_team = set()
         for m in await rs.team_members():
             k = cm.name_key(m.get("name"))
             if k:
-                out[k] = {**out.get(k, {}), "name": m["name"], "email": (m.get("email") or "").lower() or None, "active": True,
+                on_team.add(k)
+                out[k] = {**out.get(k, {}), "name": m["name"], "email": (m.get("email") or "").lower() or out.get(k, {}).get("email"), "active": True,
                           "reports_to": m.get("reports_to") or out.get(k, {}).get("reports_to"), "role": m.get("role") or out.get(k, {}).get("role")}
-        team = await _db().settings.find_one({"key": "team"}, {"_id": 0, "former": 1}) or {}
+        current_emails = {(m.get("email") or "").lower() for m in team.get("members") or []}
         for f in team.get("former") or []:
             k = cm.name_key(f.get("name"))
-            if k and k not in out:
-                out[k] = {"name": f["name"], "email": f.get("email"), "active": False}
+            if not k or k in on_team or (f.get("email") or "").lower() in current_emails:
+                continue
+            out[k] = {**out.get(k, {}), "name": f["name"], "email": (f.get("email") or out.get(k, {}).get("email")), "active": False,
+                      "successor": (f.get("successor") or {}).get("name")}
         for name in rm.DEPARTED:
-            out[cm.name_key(name)] = {**out.get(cm.name_key(name), {"name": name, "email": None}), "active": False}
+            k = cm.name_key(name)
+            if k not in on_team:
+                out[k] = {**out.get(k, {"name": name, "email": None}), "active": False}
         return out
     return await cache.memo("crm", "people", 60, load)
+
+
+async def person_by_email(email: Optional[str]) -> Optional[dict]:
+    if not email:
+        return None
+    e = email.lower()
+    return next((p for p in (await people_map()).values() if (p.get("email") or "").lower() == e), None)
+
+
+async def manager_of(owner: Optional[str]) -> Optional[dict]:
+    """The owner's manager from the roster's reporting lines (Settings > Sales people)."""
+    people = await people_map()
+    p = person_for(owner, people) or {}
+    return person_for(p.get("reports_to"), people) if p.get("reports_to") else None
 
 
 def person_for(owner: Optional[str], people: dict) -> Optional[dict]:
@@ -793,188 +824,55 @@ async def home_summary(user: dict) -> Optional[dict]:
             "overdue_count": len(overdue), "overdue": [_deal_row(d) for d in overdue[:5]], "closing": [_deal_row(d) for d in closing[:5]], "moves": moves}
 
 
-# --- Measures ------------------------------------------------------------------------------------------------------
+# --- Measures (crm_metrics.py: every KPI is computed there, so a deal is counted the same way everywhere) -----------------
 
-MEASURES = {
-    "won_amount": "Won revenue", "won_count": "Deals won", "open_amount": "Open pipeline", "open_count": "Open deals", "weighted_amount": "Weighted pipeline",
-    "amount": "Total amount", "count": "Deals", "lost_amount": "Lost amount", "lost_count": "Deals lost", "no_opp_count": "Closed – no opportunity",
-    "win_rate": "Win rate", "avg_won": "Average won deal", "avg_days_to_close": "Average days to close", "arr": "Annual recurring revenue (won)",
-}
-MONEY_MEASURES = {"won_amount", "open_amount", "weighted_amount", "amount", "lost_amount", "avg_won", "arr"}
-GROUPS = {"owner": "Sales rep", "product": "Product", "family": "Product family", "region": "Region", "country": "Country", "deal_type": "Deal type",
-          "stage_label": "Stage", "stage_group": "Outcome", "pipeline": "Pipeline", "source": "Deal source", "team": "Sales team", "license_type": "Licence type",
-          "deployment": "Deployment", "forecast_category": "Forecast category", "company_name": "Company", "month": "Month", "quarter": "Quarter",
-          "year": "Year", "none": "Total"}
-DATE_BASES = {"closed_on": "Closed in", "created_date": "Created in", "close_date": "Expected to close in"}
+from crm_metrics import DATE_BASES, GROUPS, MEASURES, MONEY_MEASURES, group_rows, in_period, measure, preset_period, shift_period  # noqa: E402
+import crm_metrics as mx  # noqa: E402
 
 
-def measure(deals: List[Tuple[dict, float]]) -> dict:
-    """All measures for a set of (deal, share) pairs; share < 1 when a deal's amount is split across products."""
-    m = Counter()
-    days = []
-    for d, w in deals:
-        amt = (d.get("amount") or 0) * w
-        g = d.get("stage_group")
-        m["count"] += w
-        m["amount"] += amt
-        if g == "won":
-            m["won_count"] += w
-            m["won_amount"] += amt
-            m["arr"] += (d.get("arr") or 0) * w
-            if d.get("days_to_close") is not None:
-                days.append(d["days_to_close"])
-        elif g == "lost":
-            m["lost_count"] += w
-            m["lost_amount"] += amt
-        elif g == "no_opp":
-            m["no_opp_count"] += w
-        elif g == "open":
-            m["open_count"] += w
-            m["open_amount"] += amt
-            m["weighted_amount"] += (d.get("weighted_amount") or 0) * w
-        if d.get("amount") is None:
-            m["missing_amount"] += w
-    out = {k: round(v, 2) for k, v in m.items()}
-    decided = m["won_count"] + m["lost_count"]
-    out["win_rate"] = round(m["won_count"] / decided, 4) if decided else None
-    out["avg_won"] = round(m["won_amount"] / m["won_count"], 2) if m["won_count"] else None
-    out["avg_days_to_close"] = round(sum(days) / len(days), 1) if days else None
-    for k in MEASURES:
-        out.setdefault(k, 0)
-    return out
+async def placeholders() -> set:
+    """Accounts made from a deal's company name and not yet confirmed: deals on them count as ambiguous links."""
+    async def load():
+        return {c["id"] async for c in _db().crm_companies.find({"$or": [{"placeholder": True}, {"created_from": "deal"}], "merged_into": {"$exists": False}},
+                                                                 {"_id": 0, "id": 1})}
+    return await cache.memo("crm", "placeholders", 60, load)
 
 
-def _period_key(d: Optional[str], group: str) -> Optional[str]:
-    if not d:
-        return None
-    return d[:7] if group == "month" else cm.quarter_of(d) if group == "quarter" else d[:4]
+async def _events_between(ids: List[str], start: str, end: str) -> List[dict]:
+    return await _db().crm_deal_events.find({"deal_id": {"$in": ids}, "at": {"$gte": start, "$lte": end}, "kind": {"$in": ["pushed_out", "pulled_in"]}},
+                                            {"_id": 0, "deal_id": 1, "kind": 1, "at": 1}).to_list(20000)
 
 
-def _group_values(d: dict, group: str, basis: str) -> List[Tuple[str, float]]:
-    if group == "none":
-        return [("Total", 1.0)]
-    if group in ("month", "quarter", "year"):
-        k = _period_key(d.get(basis), group)
-        return [(k or "No date", 1.0)]
-    if group in ("product", "family"):
-        return [(k, 1.0) for k, _ in _line_parts(d, group)]
-    return [(str(d.get(group) or "Not recorded"), 1.0)]
-
-
-def _line_parts(d: dict, group: str) -> List[Tuple[str, dict]]:
-    """A deal cut into its product lines, each part carrying that line's value and weighted value (never an even split).
-    A deal without lines is one part, "Unassigned"."""
-    lines = d.get("lines") or []
-    if not lines:
-        return [("Unassigned", d)]
-    amt = d.get("amount") or 0
-    weights = {w.get("line_id"): w.get("weighted") for w in (d.get("weighting") or {}).get("lines") or []}
-    parts: Dict[str, dict] = {}
-    for x in lines:
-        k = (x.get("family") or "Other") if group == "family" else (x.get("product") or "Other")
-        share = ((x.get("value_usd") or 0) / amt) if amt else 1 / len(lines)
-        p = parts.get(k)
-        if not p:
-            parts[k] = {**d, "amount": x.get("value_usd") or 0, "weighted_amount": weights.get(x.get("id")) or 0, "arr": (d.get("arr") or 0) * share}
-        else:
-            p["amount"] += x.get("value_usd") or 0
-            p["weighted_amount"] += weights.get(x.get("id")) or 0
-            p["arr"] += (d.get("arr") or 0) * share
-    return list(parts.items())
-
-
-def in_period(d: dict, basis: str, start: Optional[str], end: Optional[str]) -> bool:
-    v = d.get(basis)
-    if not (start or end):
-        return True
-    if not v:
-        return False
-    return (not start or v >= start) and (not end or v <= end)
-
-
-def _parts(d: dict, group: str, basis: str) -> List[Tuple[str, dict]]:
-    if group in ("product", "family"):
-        return _line_parts(d, group)
-    return [(k, d) for k, _ in _group_values(d, group, basis)]
-
-
-def group_rows(deals: List[dict], group: str, basis: str, split: Optional[str] = None) -> Dict[Any, dict]:
-    """Measures per group (and split). By product or product line a deal counts once in each line it has, with that
-    line's value."""
-    buckets: Dict[Any, List[Tuple[dict, float]]] = defaultdict(list)
-    for d in deals:
-        for k, part in _parts(d, group, basis):
-            if split and split != "none":
-                for k2, part2 in _parts(part, split, basis):
-                    buckets[(k, k2)].append((part2, 1.0))
-            else:
-                buckets[k].append((part, 1.0))
-    return {k: measure(v) for k, v in buckets.items()}
-
-
-def shift_period(start: str, end: str, how: str) -> Tuple[str, str]:
-    s, e = date.fromisoformat(start), date.fromisoformat(end)
-    if how == "yoy":
-        def back(x: date) -> date:
-            try:
-                return x.replace(year=x.year - 1)
-            except ValueError:
-                return x.replace(year=x.year - 1, day=28)
-        return back(s).isoformat(), back(e).isoformat()
-    length = (e - s).days + 1
-    return (s - timedelta(days=length)).isoformat(), (s - timedelta(days=1)).isoformat()
-
-
-def preset_period(preset: str, today: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
-    t = date.fromisoformat(today or _today())
-    q0 = date(t.year, 3 * ((t.month - 1) // 3) + 1, 1)
-    if preset == "this_quarter":
-        e = date(q0.year + (q0.month + 3 > 12), (q0.month + 2) % 12 + 1, 1) - timedelta(days=1)
-        return q0.isoformat(), e.isoformat()
-    if preset == "last_quarter":
-        e = q0 - timedelta(days=1)
-        return date(e.year, 3 * ((e.month - 1) // 3) + 1, 1).isoformat(), e.isoformat()
-    if preset == "this_year":
-        return f"{t.year}-01-01", f"{t.year}-12-31"
-    if preset == "last_year":
-        return f"{t.year - 1}-01-01", f"{t.year - 1}-12-31"
-    if preset == "ytd":
-        return f"{t.year}-01-01", t.isoformat()
-    if preset == "last_12_months":
-        return (t - timedelta(days=365)).isoformat(), t.isoformat()
-    if preset == "last_30_days":
-        return (t - timedelta(days=30)).isoformat(), t.isoformat()
-    if preset == "last_90_days":
-        return (t - timedelta(days=90)).isoformat(), t.isoformat()
-    if preset == "this_month":
-        return t.replace(day=1).isoformat(), t.isoformat()
-    if preset == "next_quarter":
-        s = date(q0.year + (q0.month + 3 > 12), (q0.month + 2) % 12 + 1, 1)
-        e = date(s.year + (s.month + 3 > 12), (s.month + 2) % 12 + 1, 1) - timedelta(days=1)
-        return s.isoformat(), e.isoformat()
-    return None, None
+async def metric_inputs(user: dict, quota_by_owner: Optional[dict] = None, quota_total: Optional[float] = None) -> "mx.Inputs":
+    return mx.Inputs(placeholders=await placeholders(), events=_events_between, quota_by_owner=quota_by_owner, quota_total=quota_total, today=_today())
 
 
 async def analytics(user: dict, *, f: Filters, group: str = "owner", split: Optional[str] = None, basis: str = "closed_on",
                     start: Optional[str] = None, end: Optional[str] = None, compare: str = "none",
-                    compare_start: Optional[str] = None, compare_end: Optional[str] = None, sort: str = "won_amount", limit: int = 50) -> dict:
+                    compare_start: Optional[str] = None, compare_end: Optional[str] = None, sort: str = "won_amount", limit: int = 50,
+                    include_overdue: bool = False) -> dict:
+    """The Analytics tab (a thin wrapper over the shared metrics module): every measure by one grouping, with an
+    optional comparison period, and the quality block."""
     if group not in GROUPS or (split and split not in GROUPS) or basis not in DATE_BASES:
         raise HTTPException(status_code=422, detail="Unknown grouping or date basis")
     deals = await deals_for(user, f)
-    cur = [d for d in deals if in_period(d, basis, start, end)]
-    rows = group_rows(cur, group, basis, split)
-    cmp_rows, cmp_period = {}, None
+    opts = mx.Options(include_overdue=include_overdue)
+    q = mx.QueryIn(measures=["count"], group_by=group, split_by=split, date_basis=basis, options=opts)
+    inp = await metric_inputs(user)
+    cur = await mx.pane(deals, q, inp, filters={}, basis=basis, start=start, end=end, opts=opts)
+    rows = cur["rows"]
+    cmp_rows, cmp_period, prev = {}, None, None
     if compare in ("prev", "yoy") and start and end:
         cmp_period = shift_period(start, end, compare)
     elif compare == "custom" and compare_start and compare_end:
         cmp_period = (compare_start, compare_end)
     if cmp_period:
-        prev = [d for d in deals if in_period(d, basis, *cmp_period)]
-        cmp_rows = group_rows(prev, group, basis, split)
+        prev = await mx.pane(deals, q, inp, filters={}, basis=basis, start=cmp_period[0], end=cmp_period[1], opts=opts)
+        cmp_rows = prev["rows"]
     keys = set(rows) | set(cmp_rows)
     out = []
     for k in keys:
-        a, b = rows.get(k) or measure([]), cmp_rows.get(k) if cmp_period else None
+        a, b = rows.get(k) or measure([]), (cmp_rows.get(k) or measure([])) if cmp_period else None
         row = {"key": list(k) if isinstance(k, tuple) else k, "label": " · ".join(k) if isinstance(k, tuple) else k, **a}
         if b is not None:
             row["compare"] = b
@@ -985,22 +883,24 @@ async def analytics(user: dict, *, f: Filters, group: str = "owner", split: Opti
         out.sort(key=lambda r: str(r["key"]))
     else:
         out.sort(key=lambda r: -(r.get(sort) or 0) if not isinstance(r.get(sort), str) else 0)
-    total = measure([(d, 1.0) for d in cur])
+    total = cur["totals"]
     res = {"rows": out[:limit] if group not in ("month", "quarter", "year") else out, "total_rows": len(out), "total": total,
-           "period": {"start": start, "end": end, "basis": basis, "basis_label": DATE_BASES[basis]}, "group": group, "group_label": GROUPS[group],
-           "split": split, "notes": []}
+           "period": cur["period"], "group": group, "group_label": GROUPS[group], "split": split, "notes": [], "quality": cur["quality"]}
     if cmp_period:
-        res["compare_total"] = measure([(d, 1.0) for d in deals if in_period(d, basis, *cmp_period)])
+        res["compare_total"] = prev["totals"]
         res["compare_period"] = {"start": cmp_period[0], "end": cmp_period[1]}
+        res["compare_quality"] = prev["quality"]
     if group in ("product", "family") or split in ("product", "family"):
         res["notes"].append("By product line, a deal counts once in each line it has, with that line's value. Deals without product lines "
                             "show as Unassigned.")
-    undated = sum(1 for d in deals if not d.get(basis))
+    undated = sum(1 for d in deals if not mx.basis_value(d, basis))
     if (start or end) and undated:
         res["notes"].append(f"{undated} deals have no {DATE_BASES[basis].lower().replace(' in', '')} date and are left out of this period.")
     missing = int(total.get("missing_amount") or 0)
     if missing:
         res["notes"].append(f"{missing} deals in this view have no amount recorded; they count as deals but add nothing to revenue.")
+    if total.get("overdue_count"):
+        res["notes"].append(f"{int(total['overdue_count'])} open deals have a close date in the past: they are left out of open pipeline and shown as overdue.")
     return res
 
 
@@ -1542,10 +1442,10 @@ async def get_deal(deal_id: str, user: dict = Depends(get_current_admin)):
 async def get_analytics(user: dict = Depends(get_current_admin), f: Filters = Depends(_filter_params), group: str = "owner", split: Optional[str] = None,
                         basis: str = "closed_on", preset: Optional[str] = "ytd", start: Optional[str] = None, end: Optional[str] = None,
                         compare: Literal["none", "prev", "yoy", "custom"] = "none", compare_start: Optional[str] = None, compare_end: Optional[str] = None,
-                        sort: str = "won_amount", limit: int = Query(50, ge=1, le=500)):
+                        sort: str = "won_amount", limit: int = Query(50, ge=1, le=500), include_overdue: bool = False):
     s, e = _period(preset, start, end)
     return await analytics(user, f=f, group=group, split=split, basis=basis, start=s, end=e, compare=compare, compare_start=compare_start,
-                           compare_end=compare_end, sort=sort, limit=limit)
+                           compare_end=compare_end, sort=sort, limit=limit, include_overdue=include_overdue)
 
 
 @router.get("/movement")
@@ -1726,6 +1626,7 @@ class ReportIn(BaseModel):
     description: Optional[str] = Field(default=None, max_length=500)
     config: dict = Field(default_factory=dict)
     shared: bool = False
+    query: Optional[mx.QueryIn] = None  # the generic query payload (POST /crm/query); GET /reports/{id}/run runs it
 
 
 REPORT_TEMPLATES = [
@@ -1757,7 +1658,8 @@ async def list_reports(user: dict = Depends(get_current_admin)):
 
 @router.post("/reports", status_code=201)
 async def create_report(body: ReportIn, user: dict = Depends(get_current_admin)):
-    doc = {"id": _id(), **body.model_dump(), "owner_id": user["id"], "owner_name": user.get("name"), "created_at": now_iso(), "updated_at": now_iso()}
+    doc = {"id": _id(), **body.model_dump(by_alias=True, exclude_none=True), "owner_id": user["id"], "owner_name": user.get("name"), "created_at": now_iso(),
+           "updated_at": now_iso()}
     await _db().crm_reports.insert_one(dict(doc))
     doc.pop("_id", None)
     return doc
@@ -1768,7 +1670,11 @@ async def update_report(report_id: str, body: ReportIn, user: dict = Depends(get
     r = await _db().crm_reports.find_one({"id": report_id}, {"_id": 0})
     if not r or (r["owner_id"] != user["id"] and user.get("role") != "admin"):
         raise HTTPException(status_code=404, detail="Report not found")
-    await _db().crm_reports.update_one({"id": report_id}, {"$set": {**body.model_dump(), "updated_at": now_iso()}})
+    vals = body.model_dump(by_alias=True, exclude_none=True)
+    upd: dict = {"$set": {**vals, "updated_at": now_iso()}}
+    if body.query is None and r.get("query"):
+        upd["$unset"] = {"query": ""}
+    await _db().crm_reports.update_one({"id": report_id}, upd)
     return await _db().crm_reports.find_one({"id": report_id}, {"_id": 0})
 
 
@@ -1992,6 +1898,7 @@ class SettingsIn(BaseModel):
     free_mail_extra: Optional[List[str]] = Field(default=None, max_length=500)
     fx_rates: Optional[Dict[str, float]] = Field(default=None, max_length=200)
     approval_discount_pct: Optional[float] = Field(default=None, ge=0, le=100)
+    no_touch_days: Optional[int] = Field(default=None, ge=1, le=365)
 
 
 @router.get("/settings")

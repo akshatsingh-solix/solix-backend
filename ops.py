@@ -467,6 +467,12 @@ async def background_loop() -> None:
             await crm.resume_imports()
         except Exception:  # noqa: BLE001
             logger.exception("CRM import resume failed")
+        if n % 5 == 4:
+            try:  # CRM signals, time-based notifications, weekly forecast snapshot, daily digest (crm_work.py)
+                import crm_work
+                await crm_work.maintain()
+            except Exception:  # noqa: BLE001
+                logger.exception("CRM work upkeep failed")
         if n % 10 == 3:
             try:  # CRM weighting: the one-time migration, then the nightly learned rep factors (crm_deals.py)
                 import crm_deals

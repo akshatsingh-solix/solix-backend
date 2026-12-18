@@ -126,11 +126,32 @@ async def _with_crm(builder, user: dict, access: dict) -> dict:
     return out
 
 
+async def _executive(user: dict, access: dict) -> dict:
+    """The leadership overview is built in the browser; Home adds the CRM card (bookings vs quota and pace)."""
+    out: dict = {}
+    if permissions.RANK[access.get("crm", "none")] >= 1:
+        import crm
+        import crm_insights
+        try:
+            card = await crm.home_summary(user)
+            if card:
+                card["pace"] = (await crm_insights.home_card(user) or {}).get("pace")
+        except Exception:  # Home always opens, even if the CRM card can't be built
+            card = None
+        if card:
+            out["crm"] = card
+    return out
+
+
 @router.get("")
 async def home(user: dict = Depends(get_current_admin), view: str = ""):
     prof = await permissions.profile(user)
     variant = view if view in permissions.DASHBOARDS and (user.get("role") == "admin" or view == prof["dashboard"]) else prof["dashboard"]
     builder = BUILDERS.get(variant)
+    if variant == "executive":
+        data = await _executive(user, prof["access"]) or None
+    else:
+        data = await _with_crm(builder, user, prof["access"]) if builder and variant in ("rep", "manager") else \
+            await builder(user, prof["access"]) if builder else None
     return {"dashboard": variant, "dashboards": permissions.DASHBOARDS if user.get("role") == "admin" else {variant: permissions.DASHBOARDS[variant]},
-            "data": await _with_crm(builder, user, prof["access"]) if builder and variant in ("rep", "manager") else
-            await builder(user, prof["access"]) if builder else None}
+            "data": data}

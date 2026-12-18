@@ -90,6 +90,7 @@ async def save_territories(values: dict) -> dict:
     clean = {k: values[k] for k in rm.DEFAULT_TERRITORIES if k in values}
     await _db().settings.update_one({"key": "territories"}, {"$set": {**clean, "updated_at": now_iso()}}, upsert=True)
     cache.bump("radar_ctx")
+    cache.bump("crm")  # reporting lines: CRM team scope and approvals
     return await territories()
 
 

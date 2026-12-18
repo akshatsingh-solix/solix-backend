@@ -234,6 +234,11 @@ import crm_links  # noqa: E402 - accounts, companies, contacts, links, Needs lin
 app.include_router(crm_links.router)
 import crm_deals  # noqa: E402 - deal create and edit, product lines, products, pipelines, weighting, quotas, product repair
 app.include_router(crm_deals.router)
+import crm_work  # noqa: E402 - tasks, activities, signals, and the CRM inbox (/api/admin/inbox)
+import crm_insights  # noqa: E402 - home per persona, pace, forecast, board, search, the generic query, data health
+app.include_router(crm_work.router)
+app.include_router(crm_work.inbox_router)
+app.include_router(crm_insights.router)
 app.include_router(crm.router)
 import storage  # noqa: E402
 app.include_router(storage.router)

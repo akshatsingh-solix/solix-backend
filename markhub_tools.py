@@ -228,6 +228,45 @@ api_tool("crm_lookup", "Digiprise record for a person or company: their company,
          feature="crm", method="GET", path="/api/admin/crm/lookup", props={"email": S, "domain": S},
          examples=("is acme a customer", "do we have a deal with this company", "who owns globex in the CRM", "crm history for jane@acme.com"))
 
+FORECAST = (r"forecast", r"commit", r"best case", r"\bcall\b", r"what closes", r"closing when")
+PACE = (r"quota", r"\bpace\b", r"target", r"attainment", r"behind", r"ahead", r"per week")
+SIGNALS = (r"signals?", r"need(s)? (me|you|attention)", r"at risk", r"risky", r"no touch", r"stalled", r"slipp", r"single.threaded", r"cross.sell")
+BOARD = (r"\bboard\b", r"kanban", r"column", r"by stage", r"each stage", r"stage by stage")
+CRM_ACCOUNT = (r"crm account", r"digiprise (account|company)", r"account (in|on) the crm", r"(deals|geograph|countries).*(this|the) (account|customer)")
+CRM_CONTACT = (r"crm contact", r"digiprise contact", r"contact (in|on) the crm", r"roles? on (the |our )?deals?", r"deals? (is|are) (this|that|she|he)")
+OBJECTS.update({"crm_forecast": FORECAST, "crm_quota_pace": PACE, "crm_signals": SIGNALS, "crm_pipeline_board": BOARD,
+                "crm_account_get": CRM_ACCOUNT, "crm_contact_get": CRM_CONTACT})
+QPERIOD = {"type": "string", "maxLength": 20, "description": "this_quarter (default), next_quarter, this_year, or a quarter like 2026-Q4"}
+api_tool("crm_forecast", "Sales forecast for a period: won, commit, best case, pipeline, weighted and left to target, by month, by rep (with the "
+         "manager's call) and by product line, plus how the forecast moved week by week.", access="read", feature="crm", method="GET",
+         path="/api/admin/crm/forecast", props={"period": QPERIOD, "pipeline": S, "owner": S, "family": S},
+         examples=("what is our forecast this quarter", "commit and best case by rep", "forecast by product line", "what closes next quarter",
+                   "how has the forecast call moved", "weighted forecast for Archiving"))
+api_tool("crm_quota_pace", "Quota pace: won vs quota, expected by now, pace, needed per week, commit, best case and coverage, for you, one rep or "
+         "the whole team, with each rep's attainment.", access="read", feature="crm", method="GET", path="/api/admin/crm/pace",
+         props={"period": QPERIOD, "owner": S, "persona": {"type": "string", "enum": ["rep", "manager", "leader"]}},
+         examples=("am I on track for quota", "who is behind quota", "how much do I need per week", "team attainment this quarter",
+                   "are we ahead of target", "quota pace for Pat"))
+api_tool("crm_signals", "Deals and accounts that need attention: no touch, close date passed, slipped twice, single-threaded, missing or unconfirmed "
+         "product values, discounts awaiting approval, stalled, plus Radar intent and cross-sell opportunities. Each has a one-click action.",
+         access="read", feature="crm", method="GET", path="/api/admin/crm/signals",
+         props={"kind": {"type": "string", "enum": ["risk", "opportunity"]}, "rule": {"type": "string", "enum": list(__import__("crm_work").RULES)},
+                "mine": {"type": "boolean"}, "deal_id": ID, "company_id": ID},
+         examples=("which deals need me", "deals at risk", "what should I focus on this week", "stalled deals", "cross-sell opportunities",
+                   "deals with no touch in two weeks"))
+api_tool("crm_account_get", "One CRM account (Digiprise company) in full: its company group, sibling accounts in other countries, deals, people "
+         "with their roles, links, Radar status and totals.", access="read", feature="crm", method="GET", path="/api/admin/crm/companies/{company_id}",
+         props={"company_id": ID}, required=("company_id",),
+         examples=("open the crm account", "the digiprise company record with its deals", "deals and people we have on this customer in the crm",
+                   "which countries does this customer have accounts in"))
+api_tool("crm_contact_get", "One person in the CRM (Digiprise) in full: their account, the deals they are on with their roles, lead and outreach status.",
+         access="read", feature="crm", method="GET", path="/api/admin/crm/contacts/{contact_id}", props={"contact_id": ID}, required=("contact_id",),
+         examples=("open this person's crm record", "which deals is this person on", "what role does she play on our deals", "who is he in digiprise"))
+api_tool("crm_pipeline_board", "The pipeline board: each stage of a pipeline with its deals, amount and weighted value, and deals won and lost recently.",
+         access="read", feature="crm", method="GET", path="/api/admin/crm/board",
+         props={"pipeline": {"type": "string", "enum": ["commercial", "vvp", "japan", "partner_pursuits"]}, "owner": S, "family": S},
+         examples=("show the pipeline board", "deals in each stage", "what is in contract stage", "VVP board", "my deals by stage"))
+
 # --- Outbound (EchoLocate) ----------------------------------------------------------------------------------------
 
 async def _approve_check(args: dict, cur, ctx) -> List[str]:
