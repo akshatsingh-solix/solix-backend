@@ -73,7 +73,7 @@ Render → *solix-backend* → **Environment**. Generate random values with
 | `CRUSTDATA_API_KEY` | paid job index | only if you buy credits |
 | `INSTANTLY_API_KEY`, `INSTANTLY_WEBHOOK_SECRET` | sending through Instantly | API v2 key (Instantly → Settings → Integrations → API keys) and a random secret |
 | `REACHER_URL`, `REACHER_TOKEN` | mailbox verification | see step 7 |
-| `DIGIPRISE_URL`, `DIGIPRISE_TOKEN` | Digiprise sync | from the Digiprise team (the URL can also be set in the admin) |
+| `DIGIPRISE_BASE_URL`, `DIGIPRISE_API_TOKEN`, `DIGIPRISE_WEBHOOK_SECRET` | Digiprise connection | from the Digiprise team, or set them in Settings → Digiprise connection (saved values win). `DIGIPRISE_URL` and `DIGIPRISE_TOKEN` are deprecated fallbacks |
 | `SLACK_WEBHOOK_REPLIES` / `_PIPELINE` / `_CONFLICTS` / `_WATCHDOG` | Slack alerts | or paste them in the admin (step 8) |
 
 Save; Render restarts the API. The API runs its own loop while awake (deliveries
@@ -184,7 +184,7 @@ Admin → **Outbound → Health → Integrations**.
     new strong Radar accounts;
   - **conflicts**: a lead owned by someone other than its account owner;
   - **watchdog**: stalled jobs, bounce pauses, settings and LIA changes.
-- **Digiprise**: the endpoint URL from the Digiprise team.
+- **Digiprise**: now in Settings → Digiprise connection (events URL). See step 9c.
 
 ## 9. Real sending (admin)
 
@@ -224,6 +224,27 @@ Emails carry a one-click unsubscribe header and link. Log replies in
    and check the credits logged in `vendor_usage`.
 7. **Dead-man's switch** (recommended): a free healthchecks.io check, its ping URL in `DEADMAN_URL`.
 8. **AI assistants** (optional): Admin > AI tools > Connect an AI assistant. Start with read-only tokens.
+
+## 9c. Digiprise: first connect (owner, about an hour plus review)
+
+All in Settings → **Digiprise connection**. Health is at `GET /api/admin/crm/connection/health` and in the readiness checks.
+
+1. **Connect.** Enter the API address (https) and token. Leave the mode **off**. Import the latest CSV exports first if
+   MarkHub has none yet.
+2. **Test.** Press **Test**. It reads one page of each object and Digiprise's owner, pipeline, stage and source lists,
+   and fills the maps where they are empty. Check **Maps**: every owner ID needs an email, every stage ID a MarkHub stage.
+3. **Shadow.** Set the mode to **shadow** and press **Sync now**. MarkHub reads everything and writes nothing.
+4. **Review.** Open the reconciliation report (`GET /reconcile`): how many Digiprise records already exist in MarkHub
+   by ID, how many it would claim by a confident match, how many are new, ambiguous, or only in MarkHub, and which fields
+   differ. Fix maps or records and run shadow again until it looks right.
+5. **Claim.** Press **Claim** (`POST /claim`). The Digiprise IDs go onto the matched MarkHub records, so the first pull
+   updates them instead of adding copies.
+6. **Pull.** Set the mode to **pull**. Pulls run every hour and from **Sync now**. Turn the webhook on and give its URL
+   and secret to the Digiprise team. Watch health: no partial runs, lag under a day, nothing unmapped.
+7. **Two-way.** Set the mode to **two_way** once Digiprise accepts writes. Queued pushes go out; watch the dead letters
+   and conflicts for the first days.
+
+To go back, set the mode to **off** (nothing is deleted). The owner-only purge in Settings is the only way to clear CRM data.
 
 ## 10. Every day
 

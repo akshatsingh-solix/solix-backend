@@ -225,6 +225,9 @@ services:
         sync: false
       - key: HF_TOKEN
         sync: false
+      - key: DIGIPRISE_BASE_URL
+        sync: false
+      # Deprecated fallbacks for the lead events URL and token: use Settings > Digiprise connection.
       - key: DIGIPRISE_URL
         sync: false
       - key: DIGIPRISE_TOKEN

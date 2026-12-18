@@ -562,3 +562,62 @@ past close date move to "overdue". 23% of counted deals have an assumed USD amou
 Closed-no-opportunity is 37% of closed deals and is no longer in the win rate. The first signal run opens about 1,050
 signals (no touch 483, unconfirmed lines 279, single-threaded 181, stalled 75, close date passed 34) in under 2 seconds.
 
+
+### BE4: Digiprise connection readiness
+
+API notes for the frontend (all under `/api/admin/crm/connection`, owner only for writes; core control):
+- `GET ""` returns the one connection: `mode` (`off|shadow|pull|two_way`), `base_url`, `token_set`, `token_source`
+  (`saved|environment`), `events_url`, `push_events`, `webhook_enabled`, `objects`, `page_style`, `page_size`, `max_pages`,
+  `interval_minutes`, `push{company,contact,deal}`, `push_paths`, `paths`, `ref_paths`, `deprecated[]` (plain sentences for
+  each legacy source still in use) and `state` (last sync, watermarks, cursors, shadow run; no lease). `PUT ""` takes any
+  of those (paths are `"METHOD /path"`, URLs https). Moving to `two_way` releases held pushes.
+- `GET|PUT /maps` with `owners[{user_id, name?, email?}]`, `remove_owners[]`, `pipelines[{pipeline, digiprise_id}]`,
+  `stages[{pipeline, stage, digiprise_stage_id}]`, `sources{deal|contact|status: {id: label}}`, `fields{obj: {digiprise: markhub}}`.
+  `GET` also returns `unmapped{owners, stages, pipelines, sources}` from the last pull and `owners_without_email`.
+  `POST /maps/seed` seeds owners from imported records.
+- `POST /test` returns `{ok, objects{obj: {ok, status, count, mapped[], unmapped[], modified_field}}, refs, maps{kind: {filled}}}`.
+- `POST /sync {full?}` answers 202 `{queued, started}` (409 when the mode is off). It never pulls inside the request.
+- `GET /reconcile?obj=&status=id|claim|new|ambiguous|markhub_only|claimed|conflicts` returns `{run{counts, complete, ...}, rows, total}`.
+  `POST /claim {obj?, external_ids?}` answers 202 (409 without a shadow run).
+- `GET /conflicts?obj=` returns `{conflicts[{obj, record_id, external_id, field, markhub, digiprise, winner, reason, at}], total}`.
+- `GET /dead-letters` (dead letters and held pushes), `POST /dead-letters/replay {ids|all}`, `POST /dead-letters/{id}/replay`.
+- `GET /health`: mode, last pull, `partial`, per-object watermark, lag (hours since the object last caught up) and
+  `resuming`, outbox pending/held/dead letters, webhook 24 h counts, conflicts in 7 days, unmapped counts, `problems[]`, `ok`.
+- The webhook answers 503 when an ingest fails (Digiprise retries) and when the connection is off; in shadow mode it
+  classifies instead of writing. New outbox statuses for target `digiprise`: `held` and `dead_letter`.
+- `GET /api/admin/ops/integrations` still returns `digiprise_url` and `digiprise_enabled`, read from the connection, plus
+  `digiprise_moved: true`; `PUT` writes them onto the connection.
+- The start-up purge (`crm_purge_2026_12_17`) and the import 409 that waited for its marker are gone. Start-up never
+  deletes CRM data. The owner-only purge stays and also resets the pull watermarks, cursors and shadow run.
+
+Decisions (the simplest option where §6 is open):
+- One settings document (`digiprise_connection`). An older one with `enabled` or `webhook_enabled` and no `mode` reads as
+  `pull`. Fallbacks: `DIGIPRISE_BASE_URL`; token saved, else `DIGIPRISE_API_TOKEN`, else `DIGIPRISE_TOKEN` (deprecated);
+  events URL from the old Integrations field or `DIGIPRISE_URL` (both deprecated).
+- Two kinds of push share target `digiprise` in the outbox. Lead events (lead.updated, replies, suppression, erasure)
+  go to the events URL whenever "send lead events" is on, in any mode. Record pushes (`payload.obj/op/markhub_id`) go only
+  in `two_way`; in other modes they wait as `held` and go out when two-way is turned on.
+- A record from a file or pull without a Digiprise ID is never created in Digiprise: its pushes are held until the
+  record is claimed. Only records made in MarkHub (`origin: markhub`) are created. A deal waits until its account has a
+  Digiprise ID; the account is queued for create first when it was made in MarkHub.
+- Updates send only the changed fields. Idempotency key `markhub_id:version` (anonymise: `markhub_id:erase`). Items for one
+  record go out in order: a later one waits while an earlier one is pending.
+- Conflicts per field: the base is the value the MarkHub edit started from (`local_edits.field.from`). Digiprise still
+  at the base keeps MarkHub's edit; Digiprise equal to MarkHub drops the edit; both changed compares Digiprise's
+  `modifiedDate` with the edit time to the second (date-only values by day). A tie or no Digiprise time: MarkHub if its
+  push is still queued, else the field owner (`crm.DIGIPRISE_OWNED`).
+- Unmapped owner IDs and stage IDs never overwrite the stored owner or stage; they are counted in `state.unmapped` and
+  shown on health. A Digiprise owner value is treated as an ID when it has no space and has a digit or is all capitals.
+- Lag on health is hours since each object last finished a pull, not the age of Digiprise's newest change (a quiet CRM
+  is not a lagging sync). Health warns past two intervals plus a day.
+- Shadow rows store only IDs, status, name and differing fields; a run also keeps an ID-only row per matched MarkHub
+  record so "only in MarkHub" can be counted, and up to 200 sample rows of those. Shadow rows expire after 30 days,
+  conflict log rows after 90.
+- A stale map entry (pointing at a record that no longer exists) is dropped and re-pointed instead of making a copy.
+- Erased contacts are never reimported; the anonymise push goes only when the contact has a Digiprise ID.
+- MQLs and later lead stages become CRM contacts (`origin: markhub`, `lead_status`) only in two-way mode; a Radar owner
+  change becomes an account owner edit (and push) only in two-way mode, for accounts linked to the Radar company.
+- More than 2,000 records touched in one pull relink everything; otherwise only the touched records are relinked.
+- Existing tests changed by the spec: the start-up purge tests in `tests/test_storage.py` now check that start-up never
+  deletes CRM data, that imports do not wait for a marker, and that the owner purge resets the pull; the purge-marker
+  setup lines were removed from the CRM test modules.

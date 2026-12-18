@@ -24,20 +24,43 @@ shown as *Stopped: server restarted* and continues from its checkpoint within a 
 with **Resume**. **Stop** ends a running import; rows already in are kept. Rebuild links also runs in the
 background and shows in the same list.
 
-## Live connection (when the Digiprise API is ready)
+## Live connection
 
-Settings → **Digiprise connection** (owner only unless delegated):
+Settings → **Digiprise connection** (owner only unless delegated) is the one place for everything Digiprise:
+`GET|PUT /api/admin/crm/connection`. The old Integrations "Digiprise URL" and the `DIGIPRISE_URL` / `DIGIPRISE_TOKEN`
+variables still work as fallbacks and show as deprecated there.
 
 | Setting | What it does |
 |---|---|
-| API address, sign-in, token | Pull on a schedule (ops loop). The token is stored encrypted and never shown again. |
-| Field mapping (Advanced) | Digiprise field → MarkHub field, per object. Defaults match the export columns. |
-| Webhook | `POST /api/integrations/digiprise/webhook`, HMAC-signed. The secret is shown once when it is made. Events are de-duplicated by event id. |
-| Test / Sync now / Change log | Check the connection, pull now, see every pull and webhook. |
+| Mode | `off`, `shadow` (read and compare, write nothing), `pull` (Digiprise → MarkHub) or `two_way` (also push MarkHub edits). |
+| API address, token | `DIGIPRISE_BASE_URL` and `DIGIPRISE_API_TOKEN` are the fallbacks. The token is stored encrypted and never shown again. |
+| Maps | Digiprise owner IDs to people, pipeline and stage IDs to MarkHub stages, deal and contact sources. Seeded from the exports and filled by **Test** and shadow runs; a person's entry always wins. |
+| Field mapping (Advanced) | Digiprise field → MarkHub field, per object. Defaults know Digiprise's own API names (`opportunityName`, `stageId`, `modifiedDate`, ...) and the export columns. |
+| Webhook | `POST /api/integrations/digiprise/webhook`, HMAC-signed. An event counts as done only once it is saved; a failure answers 503 so Digiprise retries. Deletes mark the record "no longer in Digiprise". |
+| Test / Sync now / Health | Check the connection, queue a pull, see lag, partial runs, the push queue, dead letters and conflicts. |
 
-API records and file imports go through the same path, so switching from files to the API changes nothing
-downstream. `DIGIPRISE_API_TOKEN` and `DIGIPRISE_WEBHOOK_SECRET` can be set on the server instead.
-Stored secrets are encrypted with a key derived from `JWT_SECRET`: rotating that secret means re-entering them.
+**Pulls** run in the background (one at a time, with a lease), every `interval_minutes`, or when someone presses
+**Sync now** (which only queues one). Each object resumes from Digiprise's newest `modifiedDate` seen. A pull that reaches
+the page cap says "partial" and the next run continues from its saved cursor. 429 and 5xx answers are retried with
+backoff, honouring `Retry-After`.
+
+**Pushes** (two-way only) go through the ops outbox: company, contact and deal create and update, and contact
+anonymise on erasure. Each push carries `markhub_id:version` as its idempotency key and only the changed fields. A record
+MarkHub got from a file and has no Digiprise ID for waits ("held") until it is claimed; it is never created again.
+Failures are retried with backoff; a refusal goes to the dead letters, where it can be replayed. When Digiprise answers a
+create, its ID goes into `crm_external_ids` at once, so the echo on the next pull updates the same record.
+
+**Conflicts** are decided per field. If Digiprise still has the value MarkHub's edit started from, MarkHub's edit stays.
+If both changed, the later change wins, to the second; on a tie MarkHub wins while its push is still queued, else the
+field's owner (Digiprise owns names, stages, pipelines, owners, close dates and amounts of deals, and the name, domain, owner, country and industry or title fields of accounts and contacts). Every decision is logged
+(`GET /api/admin/crm/connection/conflicts`).
+
+MQLs, Radar owner changes, EchoLocate replies, suppression and erasure use the same connection: lead events go to the
+events URL when "Send lead events" is on; record pushes only in two-way mode.
+
+API records, webhooks and file imports go through the same path, so switching from files to the API changes nothing
+downstream. Stored secrets are encrypted with a key derived from `JWT_SECRET`: rotating that secret means re-entering them.
+The first connect is a runbook: see "Digiprise" in `docs/GO-LIVE.md`.
 
 ## Old and incomplete records
 
