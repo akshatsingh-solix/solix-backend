@@ -332,3 +332,10 @@ def test_contact_review_queue_puts_people_with_deals_first(db):
     q = run(crm_links.review_links(ADMIN, kind="contact_account", page=1, per_page=50))
     order = [one(db, "crm_contacts", {"id": g["from"]["id"]})["external_id"] for g in q["items"]]
     assert order == ["2", "4", "3", "1"], order  # with deals first, then the most recently active
+
+
+def test_analytics_by_pipeline_shows_the_pipeline_name_not_its_key(db):
+    imp("deal", [deal("Orvane renewal", "Orvane Labs"), deal("Kestrel archive", "Kestrel Foods", Pipeline="VVP")])
+    res = run(crm.analytics(ADMIN, f=crm.Filters(), group="pipeline", basis="created_date"))
+    labels = {r["key"]: r["label"] for r in res["rows"]}
+    assert labels == {"commercial": "Commercial", "vvp": "VVP"}, labels  # 'S' in the export is the Commercial pipeline

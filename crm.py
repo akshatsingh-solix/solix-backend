@@ -980,10 +980,14 @@ async def analytics(user: dict, *, f: Filters, group: str = "owner", split: Opti
         prev = await mx.pane(deals, q, inp, filters={}, basis=basis, start=cmp_period[0], end=cmp_period[1], opts=opts)
         cmp_rows = prev["rows"]
     keys = set(rows) | set(cmp_rows)
+    names = {}
+    if group == "pipeline" or split == "pipeline":  # rows are keyed by pipeline_key: show the pipeline's name
+        names = {p["key"]: p.get("name") or p["key"] async for p in _db().crm_pipelines.find({}, {"_id": 0, "key": 1, "name": 1})}
     out = []
     for k in keys:
         a, b = rows.get(k) or measure([]), (cmp_rows.get(k) or measure([])) if cmp_period else None
-        row = {"key": list(k) if isinstance(k, tuple) else k, "label": " · ".join(k) if isinstance(k, tuple) else k, **a}
+        parts = k if isinstance(k, tuple) else (k,)
+        row = {"key": list(k) if isinstance(k, tuple) else k, "label": " · ".join(str(names.get(x, x)) for x in parts), **a}
         if b is not None:
             row["compare"] = b
             row["delta"] = {m: (None if a.get(m) is None or b.get(m) is None else round((a.get(m) or 0) - (b.get(m) or 0), 4)) for m in MEASURES}
