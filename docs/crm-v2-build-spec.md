@@ -571,11 +571,13 @@ API notes for the frontend (all under `/api/admin/crm/connection`, owner only fo
   `interval_minutes`, `push{company,contact,deal}`, `push_paths`, `paths`, `ref_paths`, `deprecated[]` (plain sentences for
   each legacy source still in use) and `state` (last sync, watermarks, cursors, shadow run; no lease). `PUT ""` takes any
   of those (paths are `"METHOD /path"`, URLs https). Moving to `two_way` releases held pushes.
-- `GET|PUT /maps` with `owners[{user_id, name?, email?}]`, `remove_owners[]`, `pipelines[{pipeline, digiprise_id}]`,
-  `stages[{pipeline, stage, digiprise_stage_id}]`, `sources{deal|contact|status: {id: label}}`, `fields{obj: {digiprise: markhub}}`.
-  `GET` also returns `unmapped{owners, stages, pipelines, sources}` from the last pull and `owners_without_email`.
+- `PUT /maps` takes `owners[{user_id, name?, email?}]`, `remove_owners[]`, `pipelines{pipeline_key: digiprise_id|null}`,
+  `stages[{pipeline, stage, digiprise_stage_id}]`, `deal_sources|contact_sources|contact_statuses{id: label}` and
+  `fields{obj: {digiprise_field: markhub_field or ""}}`. `GET /maps` (and both answers) return `pipelines[]`, `stages[]`,
+  `owners[]`, the three source maps, `fields{obj: {mapping, markhub_fields}}`, `unmapped` from the last pull and
+  `owners_without_email`.
   `POST /maps/seed` seeds owners from imported records.
-- `POST /test` returns `{ok, objects{obj: {ok, status, count, mapped[], unmapped[], modified_field}}, refs, maps{kind: {filled}}}`.
+- `POST /test` returns `{ok, checked_at, objects{obj: {..., mapped[], modified_field}}, maps{kind: {filled}}}`.
 - `POST /sync {full?}` answers 202 `{queued, started}` (409 when the mode is off). It never pulls inside the request.
 - `GET /reconcile?obj=&status=id|claim|new|ambiguous|markhub_only|claimed|conflicts` returns `{run{counts, complete, ...}, rows, total}`.
   `POST /claim {obj?, external_ids?}` answers 202 (409 without a shadow run).
