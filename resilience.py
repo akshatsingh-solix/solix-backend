@@ -12,6 +12,9 @@ Two ASGI middlewares, mounted *inside* the CORS middleware so every response the
    gets that stored response instead of running again. A request still being processed answers 409 "in progress";
    a request that failed with a 5xx (or never finished) leaves no record, so its retry runs normally.
    Keys are scoped to the caller (a hash of their Authorization header), the method and the path.
+   Credentials are never stored: sign-in is not covered at all, and a response that carries a token, password or
+   secret (user create and reset, MCP tokens) is remembered only as "done", so a retry answers 409 "already done"
+   instead of replaying the secret from the database.
 """
 from __future__ import annotations
 
@@ -25,10 +28,35 @@ from datetime import datetime, timedelta, timezone
 logger = logging.getLogger("solix.resilience")
 
 WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
-SKIP_PREFIXES = ("/api/chat/stream", "/api/mcp", "/api/outbound/webhooks")  # streams, and callers with their own retry/dedupe
+SKIP_PREFIXES = ("/api/chat/stream", "/api/mcp", "/api/outbound/webhooks",  # streams, and callers with their own retry/dedupe
+                 "/api/auth/")  # sign-in, password change, logout: harmless to repeat, and their answers are credentials
+# A JSON response holding any of these keys (at any depth) is a credential: never stored, never replayed.
+SECRET_KEYS = {"access_token", "refresh_token", "token", "temporary_password", "password", "secret", "api_key",
+               "client_secret", "webhook_secret", "private_key"}
 MAX_STORED_BODY = 512 * 1024
 KEY_TTL = timedelta(days=1)
 IN_PROGRESS_WAIT_S = 20
+
+
+def _has_secret(value, depth: int = 0) -> bool:
+    if depth > 6:
+        return False
+    if isinstance(value, dict):
+        return any((isinstance(k, str) and k.lower() in SECRET_KEYS and v not in (None, "", False))
+                   or _has_secret(v, depth + 1) for k, v in value.items())
+    if isinstance(value, list):
+        return any(_has_secret(v, depth + 1) for v in value[:200])
+    return False
+
+
+def is_secret_body(body: bytes, ctype: str) -> bool:
+    """True when a response must not be kept: JSON carrying a credential, or JSON we can't read (fail closed)."""
+    if "json" not in (ctype or "") or not body:
+        return False
+    try:
+        return _has_secret(json.loads(body))
+    except ValueError:
+        return True
 
 
 def _json(status: int, payload: dict, extra_headers=()):
@@ -84,6 +112,11 @@ class Idempotency:
             return await self.app(scope, receive, send)
 
         if prior is not None:
+            if prior.get("state") == "done" and prior.get("redacted"):
+                for m in _json(409, {"detail": "This request already went through. Refresh to see the result.", "code": "already_done"},
+                               [(b"idempotent-replay", b"true")]):
+                    await send(m)
+                return
             if prior.get("state") == "done":
                 hdrs = [(b"content-type", (prior.get("content_type") or "application/json").encode()), (b"idempotent-replay", b"true")]
                 body = prior.get("body") or b""
@@ -120,8 +153,13 @@ class Idempotency:
             await self._release(db, key)  # failed or not storable: let a retry run again
         else:
             try:
-                await db.idempotency.update_one({"key": key}, {"$set": {"state": "done", "status": status, "content_type": ctype, "body": b"".join(chunks),
-                                                                        "done_at": datetime.now(timezone.utc)}})
+                body = b"".join(chunks)
+                done = {"state": "done", "status": status, "content_type": ctype, "done_at": datetime.now(timezone.utc)}
+                if is_secret_body(body, ctype):
+                    done["redacted"] = True  # remember that it ran, never what it answered
+                else:
+                    done["body"] = body
+                await db.idempotency.update_one({"key": key}, {"$set": done})
             except Exception:  # noqa: BLE001
                 logger.exception("could not store an idempotent response")
 

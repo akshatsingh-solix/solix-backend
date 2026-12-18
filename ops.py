@@ -229,8 +229,9 @@ async def alert(code: str, message: str, *, channel: str = "watchdog", severity:
     return True
 
 
-async def watchdog() -> list:
-    """Health checks; each failing check raises a deduplicated alert."""
+async def watchdog(ping: bool = False) -> list:
+    """Health checks; each failing check raises a deduplicated alert. Only the scheduled tick pings the dead-man's
+    switch (ping=True): opening the Health page must never keep it green while the loop is dead."""
     db = _db()
     checks = []
 
@@ -299,7 +300,8 @@ async def watchdog() -> list:
     if budget:
         calls = await db.llm_calls.count_documents({"at": {"$gte": _ago(24)}})
         await check("llm_budget", calls <= budget, "Model calls (24h)", f"{calls} of a {budget} daily budget")
-    await _deadman()
+    if ping:
+        await _deadman()
     return checks
 
 
@@ -369,7 +371,7 @@ async def tick(jobs: tuple = ("outbox", "outbound", "watchdog")) -> dict:
         out["outbound"] = await outbound.tick()
     if "watchdog" in jobs:
         async with run("watchdog") as r:
-            checks = await watchdog()
+            checks = await watchdog(ping=True)
             r["counts"] = {"failing": sum(1 for c in checks if not c["ok"])}
         out["watchdog"] = r["counts"]
     return out

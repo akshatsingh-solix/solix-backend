@@ -167,7 +167,9 @@ def test_a_changed_admin_password_survives_a_restart(app, monkeypatch):
     anon = TestClient(admin.app)
     login = lambda pw: anon.post("/api/auth/login", json={"email": email, "password": pw}, headers={"X-Forwarded-For": "192.0.2.60"}).status_code
     try:
-        assert admin.post("/api/auth/password", json={"current_password": env_pw, "new_password": new_pw}).status_code == 204
+        r = admin.post("/api/auth/password", json={"current_password": env_pw, "new_password": new_pw})
+        assert r.status_code == 200  # a password change now ends other sessions and answers a fresh token
+        admin.headers.update({"Authorization": f"Bearer {r.json()['access_token']}"})
         monkeypatch.delenv("ADMIN_PASSWORD_RESET", raising=False)
         run(auth.seed_admin())
         assert login(new_pw) == 200 and login(env_pw) == 401
@@ -175,6 +177,9 @@ def test_a_changed_admin_password_survives_a_restart(app, monkeypatch):
         monkeypatch.setenv("ADMIN_PASSWORD_RESET", "1")  # the recovery path puts the env password back
         run(auth.seed_admin())
     assert login(env_pw) == 200
+    # The env reset ended the session too: sign the module's client in again.
+    r = anon.post("/api/auth/login", json={"email": email, "password": env_pw}, headers={"X-Forwarded-For": "192.0.2.61"})
+    admin.headers.update({"Authorization": f"Bearer {r.json()['access_token']}"})
 
 
 # --- legacy submissions list ---------------------------------------------------------------------------------------

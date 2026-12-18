@@ -27,7 +27,8 @@ Reference maps: pipelines and stages live on crm_pipelines (digiprise_id, stages
 `settings.digiprise_maps`. They are seeded from the CSV values, editable, and filled in by Test and shadow runs.
 
 The connection is a core control (core.py): only the owner sees or changes it, unless the owner delegates it.
-The token is stored encrypted (Fernet, keyed from JWT_SECRET) and is never sent back to the browser.
+The token is stored encrypted (Fernet, keyed from MARKHUB_SECRET_KEY, falling back to JWT_SECRET) and is never sent back
+to the browser.
 """
 from __future__ import annotations
 
@@ -116,10 +117,52 @@ def _bg() -> bool:
     return os.environ.get("OPS_LOOP", "1") != "0"
 
 
+def _fernet_keys() -> list:
+    """Keys for stored secrets, newest first. MARKHUB_SECRET_KEY encrypts; MARKHUB_SECRET_KEY_OLD (comma separated)
+    and the key derived from JWT_SECRET (how secrets were stored before) still decrypt, so setting the new key or
+    rotating JWT_SECRET never silently breaks a saved token. Without MARKHUB_SECRET_KEY the JWT_SECRET key encrypts."""
+    def derive(prefix: str, raw: str) -> bytes:
+        return base64.urlsafe_b64encode(hashlib.sha256((prefix + raw).encode()).digest())
+    keys = []
+    for raw in [os.environ.get("MARKHUB_SECRET_KEY") or ""] + (os.environ.get("MARKHUB_SECRET_KEY_OLD") or "").split(","):
+        if raw.strip():
+            keys.append(derive("markhub-secrets:", raw.strip()))
+    keys.append(derive("markhub-crm:", os.environ.get("JWT_SECRET", "")))  # the legacy key
+    return list(dict.fromkeys(keys))
+
+
 def _fernet():
-    from cryptography.fernet import Fernet
-    key = hashlib.sha256(("markhub-crm:" + os.environ.get("JWT_SECRET", "")).encode()).digest()
-    return Fernet(base64.urlsafe_b64encode(key))
+    from cryptography.fernet import Fernet, MultiFernet
+    return MultiFernet([Fernet(k) for k in _fernet_keys()])
+
+
+# Where secrets are stored encrypted: (settings key, field).
+SECRET_FIELDS = ((KEY, "token_enc"), (KEY, "webhook_secret_enc"), ("filestore", "secret_enc"))
+
+
+async def reencrypt_secrets() -> int:
+    """Re-encrypt stored secrets that only an older key can read with the current key (ops loop). Never drops a value:
+    one no key can read is left as it is. Returns how many were re-encrypted."""
+    from cryptography.fernet import Fernet, InvalidToken
+    primary, multi, done = Fernet(_fernet_keys()[0]), _fernet(), 0
+    for key, field in SECRET_FIELDS:
+        doc = await _db().settings.find_one({"key": key}, {"_id": 0, field: 1}) or {}
+        value = doc.get(field)
+        if not value:
+            continue
+        try:
+            primary.decrypt(value.encode())
+            continue  # already on the current key
+        except InvalidToken:
+            pass
+        try:
+            fresh = multi.rotate(value.encode()).decode()
+        except InvalidToken:
+            logger.warning("stored secret %s.%s can't be read with any configured key; set MARKHUB_SECRET_KEY_OLD", key, field)
+            continue
+        await _db().settings.update_one({"key": key, field: value}, {"$set": {field: fresh}})
+        done += 1
+    return done
 
 
 def _encrypt(value: str) -> str:

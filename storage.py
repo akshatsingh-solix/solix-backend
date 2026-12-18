@@ -293,6 +293,13 @@ async def startup_tasks() -> None:
         await housekeep("start-up")
     except Exception:  # noqa: BLE001
         logger.exception("storage clean-up at start-up failed")
+    try:  # secrets saved under an older key (JWT_SECRET before MARKHUB_SECRET_KEY) move to the current key
+        import crm_sync
+        n = await crm_sync.reencrypt_secrets()
+        if n:
+            logger.info("re-encrypted %d stored secret(s) with the current key", n)
+    except Exception:  # noqa: BLE001
+        logger.exception("re-encrypting stored secrets failed")
 
 
 # --- API (owner only: core control "storage") ---------------------------------------------------------------------------

@@ -57,7 +57,7 @@ of each file in MongoDB.
 * **Which storage:** Backblaze B2 (free up to 10 GB, no card needed), Supabase Storage (free up to 1 GB, no card), Cloudflare R2
   or Amazon S3. Any S3-compatible service works.
 * **Connect it:** Settings → Database storage → File storage. Enter the endpoint, bucket, access key and secret, then
-  **Test**. The secret is stored encrypted and never shown again. Or set `FILES_S3_ENDPOINT`, `FILES_S3_BUCKET`,
+  **Test**. The secret is stored encrypted (with `MARKHUB_SECRET_KEY`, see GO-LIVE) and never shown again. Or set `FILES_S3_ENDPOINT`, `FILES_S3_BUCKET`,
   `FILES_S3_REGION`, `FILES_S3_ACCESS_KEY` and `FILES_S3_SECRET` on the server.
 * **Moving existing files:** once connected, the server moves 25 files a minute. Each copy is uploaded, its size is
   checked in the bucket, and only then is the database copy removed. A file whose checksum doesn't match its record

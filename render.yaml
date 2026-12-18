@@ -14,6 +14,9 @@ services:
         value: solix
       - key: JWT_SECRET
         generateValue: true
+      # Encrypts stored secrets; its own value so rotating JWT_SECRET never breaks the Digiprise or file-storage keys.
+      - key: MARKHUB_SECRET_KEY
+        generateValue: true
       - key: ADMIN_EMAIL
         sync: false
       - key: ADMIN_PASSWORD

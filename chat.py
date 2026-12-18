@@ -224,8 +224,9 @@ async def _save_lead(session_id: str, kind: str, args: dict, message: Optional[s
     await internal_traffic.stamp(doc, session_id=session_id)
     await db.submissions.insert_one(dict(doc))
     asyncio.create_task(notify_lead(doc))
-    try:
-        await record_submission(doc)
+    try:  # linked to the visitor's browsing, as the conversation's own capture is
+        known = await chat_leads.get_contact(session_id) or {}
+        await record_submission(doc, visitor_id=known.get("visitor_id"))
     except Exception:
         logger.exception("lead scoring failed for chat %s %s", kind, doc["id"])
     logger.info("chat %s request saved %s", kind, doc["id"])

@@ -59,7 +59,9 @@ MQLs, Radar owner changes, EchoLocate replies, suppression and erasure use the s
 events URL when "Send lead events" is on; record pushes only in two-way mode.
 
 API records, webhooks and file imports go through the same path, so switching from files to the API changes nothing
-downstream. Stored secrets are encrypted with a key derived from `JWT_SECRET`: rotating that secret means re-entering them.
+downstream. Stored secrets are encrypted with `MARKHUB_SECRET_KEY` (falling back to a key derived from `JWT_SECRET`). Secrets saved
+under `JWT_SECRET` move to the new key at the next start, so `JWT_SECRET` can then be rotated freely; to rotate
+`MARKHUB_SECRET_KEY` itself, put the old value in `MARKHUB_SECRET_KEY_OLD` for one restart.
 The first connect is a runbook: see "Digiprise" in `docs/GO-LIVE.md`.
 
 ## Old and incomplete records

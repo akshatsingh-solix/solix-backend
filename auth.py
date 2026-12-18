@@ -48,9 +48,32 @@ async def verify_password_async(plain: str, hashed: str) -> bool:
     return await asyncio.to_thread(verify_password, plain, hashed)
 
 
-def create_access_token(user_id: str, email: str) -> str:
-    payload = {"sub": user_id, "email": email, "type": "access", "exp": datetime.now(timezone.utc) + ACCESS_TTL}
+# Checked against a password when the email is unknown, so an unknown email takes as long to refuse as a wrong
+# password (no timing oracle for which staff emails exist). Made once, lazily.
+_DUMMY_HASH: Optional[str] = None
+
+
+async def _dummy_hash() -> str:
+    global _DUMMY_HASH
+    if _DUMMY_HASH is None:
+        _DUMMY_HASH = await hash_password_async(uuid.uuid4().hex)
+    return _DUMMY_HASH
+
+
+def create_access_token(user_id: str, email: str, token_version: int = 0) -> str:
+    """`tv` is the user's token version: a password change, an admin reset or signing out raises it, and every token
+    carrying an older version stops working (within the 30 s user cache)."""
+    payload = {"sub": user_id, "email": email, "type": "access", "tv": int(token_version or 0),
+               "exp": datetime.now(timezone.utc) + ACCESS_TTL}
     return jwt.encode(payload, os.environ["JWT_SECRET"], algorithm=JWT_ALGORITHM)
+
+
+async def revoke_tokens(user_id: str) -> int:
+    """Sign the user out everywhere: raise their token version. Returns the new version."""
+    await db.users.update_one({"id": user_id}, {"$inc": {"token_version": 1}})
+    doc = await db.users.find_one({"id": user_id}, {"_id": 0, "token_version": 1})
+    cache.bump("users")
+    return int((doc or {}).get("token_version") or 0)
 
 
 async def seed_admin() -> None:
@@ -64,7 +87,8 @@ async def seed_admin() -> None:
         # Recovery only: ADMIN_PASSWORD is the first password, not a standing one. Without this flag a password the
         # admin changed in MarkHub survives restarts; with it, the env value wins (set it, restart, then unset it).
         if not await verify_password_async(password, existing["password_hash"]):
-            await db.users.update_one({"email": email}, {"$set": {"password_hash": await hash_password_async(password), "password_changed_at": now_iso()}})
+            await db.users.update_one({"email": email}, {"$set": {"password_hash": await hash_password_async(password), "password_changed_at": now_iso()},
+                                                          "$inc": {"token_version": 1}})  # sessions on the old password end
             cache.bump("users")
             logger.warning("admin password reset from ADMIN_PASSWORD (ADMIN_PASSWORD_RESET is set; unset it now)")
 
@@ -88,6 +112,8 @@ async def get_current_admin(request: Request) -> dict:
     user = await cache.memo("users", sub, 30, lambda: db.users.find_one({"id": sub, "role": {"$in": list(ROLES)}}, {"_id": 0, "password_hash": 0}))
     if not user or user.get("disabled"):
         raise HTTPException(status_code=401, detail="User not found")
+    if int(payload.get("tv") or 0) != int(user.get("token_version") or 0):
+        raise HTTPException(status_code=401, detail="Session ended. Please sign in again.")
     import core
     import permissions
     await core.check_request(user, request)  # the owner's core controls are hidden from everyone else (core.py)
@@ -170,13 +196,16 @@ async def login(body: LoginRequest, request: Request):
     await check_lockout(keys, now)
 
     user = await db.users.find_one({"email": email, "role": {"$in": list(ROLES)}})
-    if not user or user.get("disabled") or not await verify_password_async(body.password, user["password_hash"]):
+    # Always one bcrypt check, so an unknown or disabled email is refused as slowly as a wrong password.
+    hashed = user["password_hash"] if user and user.get("password_hash") else await _dummy_hash()
+    good = await verify_password_async(body.password, hashed)
+    if not user or user.get("disabled") or not good:
         await record_failure(keys, now)
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
     await clear_attempts(keys)
     import permissions
-    return LoginResponse(access_token=create_access_token(user["id"], user["email"]),
+    return LoginResponse(access_token=create_access_token(user["id"], user["email"], user.get("token_version") or 0),
                          user=AdminUser(id=user["id"], email=user["email"], name=user["name"], role=user["role"], **await permissions.profile(user)))
 
 
@@ -191,8 +220,16 @@ class PasswordChange(BaseModel):
     new_password: str
 
 
-@router.post("/password", status_code=204)
+@router.post("/logout", status_code=204)
+async def logout(user: dict = Depends(get_current_admin)):
+    """Sign out: every token this person holds (on any device) stops working."""
+    await revoke_tokens(user["id"])
+
+
+@router.post("/password")
 async def change_password(body: PasswordChange, user: dict = Depends(get_current_admin)):
+    """Changes the password and ends every other session. Answers {access_token}: a fresh token for this session,
+    because the one that made the request no longer works."""
     full = await db.users.find_one({"id": user["id"]})
     if not full or not await verify_password_async(body.current_password, full["password_hash"]):
         raise HTTPException(status_code=400, detail="Your current password is incorrect")
@@ -200,4 +237,5 @@ async def change_password(body: PasswordChange, user: dict = Depends(get_current
     if len(pw) < 10 or not any(c.isalpha() for c in pw) or not any(c.isdigit() for c in pw):
         raise HTTPException(status_code=422, detail="Use at least 10 characters with letters and numbers")
     await db.users.update_one({"id": user["id"]}, {"$set": {"password_hash": await hash_password_async(pw), "password_changed_at": now_iso()}})
-    cache.bump("users")
+    version = await revoke_tokens(user["id"])
+    return {"access_token": create_access_token(user["id"], user["email"], version)}

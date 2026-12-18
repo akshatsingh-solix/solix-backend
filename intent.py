@@ -159,13 +159,47 @@ async def _note_site(ctx: dict, visitor: dict) -> None:
         "$setOnInsert": {"first_at": now}, "$inc": {"beacons": 1}}, upsert=True)
 
 
+# Fields ingest computes; only these are written back, so a lead link, an internal flag or an organisation another
+# writer stored meanwhile is never overwritten by a stale copy.
+INGEST_FIELDS = ("first_touch", "sessions", "last_session", "last_touch", "content_types", "furthest_stage", "pages_count",
+                 "industries", "candidate", "sites", "product_scores", "scored_at", "last_seen", "seen", "events_count")
+_ingest_locks: dict = {}
+
+
 async def ingest(vid: str, sid: str, events: list, ctx: dict, internal: Optional[dict] = None) -> dict:
+    """One beacon batch. Concurrent batches for one visitor (several tabs, a timed flush overlapping pagehide) are
+    serialised in this process and, across processes, written with compare-and-set on the visitor's `rev`: a batch
+    that lost the race recomputes from the fresh record, and its events are stored only once its update has won."""
+    import asyncio
+    from pymongo.errors import DuplicateKeyError
+    entry = _ingest_locks.setdefault(vid, [asyncio.Lock(), 0])  # [lock, batches using it]
+    entry[1] += 1
+    try:
+        async with entry[0]:
+            for _ in range(5):
+                try:
+                    out = await _ingest_once(vid, sid, events, ctx, internal)
+                except DuplicateKeyError:  # another process created the visitor first
+                    out = None
+                if out is not None:
+                    return out
+            logger.warning("visitor %s: ingest kept losing the race; batch dropped", vid[:12])
+            return await db.visitors.find_one({"id": vid}, {"_id": 0}) or {"id": vid}
+    finally:
+        entry[1] -= 1
+        if entry[1] <= 0:
+            _ingest_locks.pop(vid, None)
+
+
+async def _ingest_once(vid: str, sid: str, events: list, ctx: dict, internal: Optional[dict] = None) -> Optional[dict]:
+    """One attempt; None when another writer changed the visitor first (the caller tries again)."""
     import tracking_sites
     settings = await get_scoring_settings()
     now = now_iso()
     site = tracking_sites.stamp(ctx)
     visitor = await db.visitors.find_one({"id": vid}, {"_id": 0})
     new_visitor = visitor is None
+    rev = (visitor or {}).get("rev")
     import internal_traffic
     newly_internal = bool(internal) and not (visitor or {}).get("internal") and not internal_traffic.locked_out(visitor)
     if new_visitor:
@@ -235,8 +269,6 @@ async def ingest(vid: str, sid: str, events: list, ctx: dict, internal: Optional
             **({"content_type": content["type"], "stage": content["stage"], **({"industry": content["industry"]} if content.get("industry") else {})} if content else {}),
             **({"internal": True} if visitor.get("internal") or newly_internal else {}),
         })
-    if docs:
-        await db.events.insert_many(docs)
     sites = [x for x in (visitor.get("sites") or []) if x in tracking_sites.SITES]
     if site["site"] not in sites:
         sites.append(site["site"])
@@ -244,7 +276,19 @@ async def ingest(vid: str, sid: str, events: list, ctx: dict, internal: Optional
         "sites": sites, "product_scores": scores, "scored_at": now, "last_seen": now, "seen": list(seen),
         "events_count": (visitor.get("events_count") or 0) + len(docs),
     })
-    await db.visitors.update_one({"id": vid}, {"$set": visitor}, upsert=True)
+    if new_visitor:
+        res = await db.visitors.update_one({"id": vid}, {"$setOnInsert": {**visitor, "rev": 1}}, upsert=True)
+        if res.upserted_id is None:
+            return None  # created by someone else in the meantime
+        visitor["rev"] = 1
+    else:
+        guard = {"id": vid, "rev": rev} if rev is not None else {"id": vid, "rev": {"$exists": False}}
+        res = await db.visitors.update_one(guard, {"$set": {k: visitor[k] for k in INGEST_FIELDS if k in visitor}, "$inc": {"rev": 1}})
+        if not res.matched_count:
+            return None
+        visitor["rev"] = (rev or 0) + 1
+    if docs:
+        await db.events.insert_many(docs)
     if newly_internal:  # flags this browser's history, its chats and its lead too
         await internal_traffic.mark_visitor(vid, internal)
         visitor["internal"], visitor["internal_reason"] = True, internal
@@ -330,8 +374,11 @@ async def rollup_lead(lead_id: str, settings: Optional[dict] = None) -> Optional
 PROFILE_FIELDS = ("name", "company", "job_title", "phone", "country", "company_size")
 
 
-async def record_submission(sub: dict, *, visitor_id: Optional[str] = None, topics: Optional[list] = None, extra: Optional[dict] = None, tags: Optional[list] = None) -> Optional[dict]:
-    """Create/update the lead behind a form submission, sign-up or chat booking."""
+async def record_submission(sub: dict, *, visitor_id: Optional[str] = None, topics: Optional[list] = None, extra: Optional[dict] = None, tags: Optional[list] = None,
+                            count: bool = True) -> Optional[dict]:
+    """Create/update the lead behind a form submission, sign-up or chat booking. `count=False` updates the profile,
+    visitor link and scores of a submission already counted (a chat sharing more details later): it adds no
+    submission points and doesn't count it again."""
     stype = sub.get("type")
     email = (sub.get("email") or "").strip().lower()
     if not email or stype == "career":
@@ -353,7 +400,8 @@ async def record_submission(sub: dict, *, visitor_id: Optional[str] = None, topi
     if stype == "trial" and "enterprise-content-services" not in wanted:
         wanted.append("enterprise-content-services")
     direct = scoring.decay_scores(lead.get("direct_scores") or {}, lead.get("direct_scored_at"), settings["half_life_days"])
-    scoring.add_points(direct, wanted, scoring.SUBMISSION_WEIGHTS.get(stype, 0))
+    if count:
+        scoring.add_points(direct, wanted, scoring.SUBMISSION_WEIGHTS.get(stype, 0))
     types = list(lead.get("submission_types") or [])
     if stype not in types:
         types.append(stype)
@@ -383,7 +431,9 @@ async def record_submission(sub: dict, *, visitor_id: Optional[str] = None, topi
     await db.leads.update_one({"id": lead["id"]}, {"$set": {
         **changes, "direct_scores": direct, "direct_scored_at": now, "submission_types": types, "tags": tags,
         "visitor_ids": visitor_ids[-20:], "first_touch": first_touch, "last_activity_at": now, "updated_at": now,
-        "last_submission_type": stype, "submissions_count": (lead.get("submissions_count") or 0) + 1,
+        **({"last_submission_type": stype, "submissions_count": (lead.get("submissions_count") or 0) + 1} if count else {}),
+        # A new hand-raise after a person demoted the lead lets it become an MQL again.
+        **({"stage_manual": False} if count and stype in scoring.HAND_RAISE and lead.get("stage_manual") else {}),
     }})
     result = await rollup_lead(lead["id"], settings)
     import internal_traffic

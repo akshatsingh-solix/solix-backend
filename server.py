@@ -39,10 +39,47 @@ import internal_traffic
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("solix")
 
-app = FastAPI(title="Solix Technologies API")
+from contextlib import asynccontextmanager  # noqa: E402
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    """Start-up and shutdown (FastAPI's lifespan; on_event is deprecated). The functions are defined further down."""
+    await on_startup()
+    try:
+        yield
+    finally:
+        await shutdown_db_client()
+
+
+app = FastAPI(title="Solix Technologies API", lifespan=_lifespan)
 api_router = APIRouter(prefix="/api")
 
 SubmissionType = Literal["demo", "contact", "newsletter", "career", "partner", "download", "trial", "event", "chat"]
+# What the public website's own forms send. Trials, event registrations and Sol chat leads arrive through their own
+# paths (events.py, chat_leads.py, the keyed WordPress intake), so the open endpoint refuses them: otherwise anyone
+# could post an instant MQL and its sales alert.
+PUBLIC_SUBMISSION_TYPES = {"demo", "contact", "newsletter", "career", "partner", "download"}
+SUBMISSION_IP_LIMIT = (10, 600)      # forms per address per 10 minutes
+SUBMISSION_EMAIL_LIMIT = (5, 3600)   # forms per email address per hour
+_submission_hits: dict = {}
+
+
+def submission_rate_limited(key: str, limit: tuple) -> bool:
+    import time
+    from collections import deque
+    n, window = limit
+    now = time.monotonic()
+    q = _submission_hits.setdefault(key, deque())
+    while q and now - q[0] > window:
+        q.popleft()
+    if len(q) >= n:
+        return True
+    q.append(now)
+    if len(_submission_hits) > 5000:  # bounded memory on a small instance
+        for k in list(_submission_hits)[:1000]:
+            _submission_hits.pop(k, None)
+    return False
 
 
 class SubmissionCreate(BaseModel):
@@ -89,9 +126,24 @@ async def markhub_tag():
                         headers={"Cache-Control": "public, max-age=3600", "Cross-Origin-Resource-Policy": "cross-origin"})
 
 
+class PublicSubmission(SubmissionCreate):
+    # A field people never see (hidden by the form): bots that fill every input fill it too.
+    website: Optional[str] = Field(default=None, max_length=300)
+
+
 @api_router.post("/submissions", response_model=Submission, status_code=201)
-async def create_submission(payload: SubmissionCreate, request: Request, background: BackgroundTasks):
-    return await _intake(payload, request, background, source="web", ip=internal_traffic.client_ip(request))
+async def create_submission(payload: PublicSubmission, request: Request, background: BackgroundTasks):
+    if payload.type not in PUBLIC_SUBMISSION_TYPES:
+        raise HTTPException(status_code=422, detail="This form type can't be sent here")
+    ip = internal_traffic.client_ip(request)
+    if submission_rate_limited(f"ip:{ip}", SUBMISSION_IP_LIMIT) or submission_rate_limited(f"email:{payload.email.lower()}", SUBMISSION_EMAIL_LIMIT):
+        raise HTTPException(status_code=429, detail="Too many forms sent. Please wait a few minutes and try again.")
+    base = SubmissionCreate(**payload.model_dump(exclude={"website"}))
+    if (payload.website or "").strip():
+        # A bot: answer as if it worked (so it doesn't adapt), but store nothing, score nothing and alert nobody.
+        logger.info("submission dropped: hidden field filled")
+        return Submission(**base.model_dump(), id=str(uuid.uuid4()), created_at=now_iso(), source="web")
+    return await _intake(base, request, background, source="web", ip=ip)
 
 
 class WordPressSubmission(SubmissionCreate):
@@ -255,12 +307,18 @@ app.add_middleware(resilience.Idempotency)
 # Compress JSON/CSV responses; tiny responses aren't worth the CPU.
 app.add_middleware(GZipMiddleware, minimum_size=800)
 
+def cors_settings() -> dict:
+    """CORS from CORS_ORIGINS. The admin signs in with a bearer header, never a cookie, so credentials are only
+    allowed for an explicit list of origins; the open default ("*", or unset) never sends Allow-Credentials."""
+    origins = [o.strip() for o in (os.environ.get('CORS_ORIGINS') or '*').split(',') if o.strip()] or ['*']
+    return {"allow_origins": origins, "allow_credentials": '*' not in origins}
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
     allow_methods=["*"],
     allow_headers=["*"],
+    **cors_settings(),
 )
 
 
@@ -277,7 +335,6 @@ async def _step(name: str, coro):
         return None
 
 
-@app.on_event("startup")
 async def on_startup():
     # Index creation is idempotent; running it concurrently turns ~40 round trips
     # to the database into about one, so a cold start answers sooner.
@@ -461,6 +518,5 @@ async def _sol_knowledge_loop():
         await asyncio.sleep(sol_search.CMS_REFRESH_SECONDS)
 
 
-@app.on_event("shutdown")
 async def shutdown_db_client():
     client.close()

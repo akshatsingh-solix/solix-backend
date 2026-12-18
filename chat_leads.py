@@ -202,8 +202,11 @@ async def capture(session_id: str, fields: dict, *, trusted: bool, page: Optiona
         await internal_traffic.mark_chat_session(session_id, doc["internal_reason"])
     if doc.get("email"):
         try:
+            # The conversation counts as one submission, when its email first arrives (or changes to another
+            # person's); later details only update the lead, so points and the submission count don't inflate.
             await record_submission(doc, visitor_id=doc.get("visitor_id"), topics=[doc["interest"]] if doc.get("interest") else None,
-                                    extra={"language": doc.get("language")} if doc.get("language") else None, tags=["chat"])
+                                    extra={"language": doc.get("language")} if doc.get("language") else None, tags=["chat"],
+                                    count=not had_email or "email" in changed)
         except Exception:
             logger.exception("lead update failed for chat %s", session_id)
         if not had_email and alert:

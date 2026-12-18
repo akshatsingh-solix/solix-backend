@@ -264,6 +264,9 @@ async def _apply_patch(lead: dict, body: LeadPatch, user: dict) -> dict:
         if body.stage == "mql" and not lead.get("mql_at"):
             changes["mql_at"] = now
             changes["mql_line"] = lead.get("primary_line")
+            changes["mql_product"] = lead.get("primary_product")
+        # A person demoting to "lead" keeps it there against the next score rollup (scoring.evaluate_stage).
+        changes["stage_manual"] = body.stage == "lead"
         if body.stage in ("sql", "opportunity", "won") and not lead.get("sql_at"):
             changes["sql_at"] = now
         changes["stage_history"] = ((lead.get("stage_history") or []) + [{"stage": body.stage, "at": now, "by": user["email"], "reason": body.reason}])[-50:]
@@ -419,7 +422,7 @@ async def export_leads(f: LeadFilters = Depends(filters_dep), format: Literal["c
 
 def _csv_safe(v):
     # Neutralise spreadsheet formula injection from visitor-typed fields.
-    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@"):
+    if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r"):
         return "'" + v
     return v
 
@@ -791,7 +794,9 @@ async def update_user(user_id: str, body: UserPatch, me: dict = Depends(get_curr
         changes["password_hash"] = await hash_password_async(password)
         out["temporary_password"] = password
     if changes:
-        await db.users.update_one({"id": user_id}, {"$set": changes})
+        # A reset or disabling ends every session the person has (auth.py token version).
+        bump = {"$inc": {"token_version": 1}} if (body.reset_password or body.disabled) else {}
+        await db.users.update_one({"id": user_id}, {"$set": changes, **bump})
         cache.bump("radar_ctx")
         cache.bump("users")
         cache.bump("internal")  # staff addresses count as internal traffic
