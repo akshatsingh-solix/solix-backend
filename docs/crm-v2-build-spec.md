@@ -659,3 +659,36 @@ Decisions:
 - **Storage.** Accounts and contacts no longer store fingerprints; they are derived when needed.
 - **Analytics by pipeline.** Rows keep `pipeline_key` as `key` (for filters), and `label` is now the pipeline's name.
 - **After deploy, re-import the three files.** The old code split quoted rows into fragments, and the repair job cannot remove them. Re-importing claims the existing records and adds nothing twice. The contact export has exactly 100,000 rows (the export limit), so export it again in parts by created date.
+
+### BE5: platform, security, leads, content, SEO and Sol fixes (§9)
+
+Every item from `MarkHub-how-it-works.md` §7 in these areas was checked against the current code first. None had been fixed by an earlier step. Tests: `tests/test_platform_fixes.py`, `tests/test_content_ops_fixes.py` and new cases at the end of `tests/test_sol.py`.
+
+API and contract changes (for the frontend)
+- `POST /api/auth/password` answers 200 `{access_token}` instead of 204. The old token stops working, so the admin must store the new one (until it does, a password change signs the person out).
+- New `POST /api/auth/logout` (204) ends every session the person has. JWTs carry `tv` (token version). A password change, an admin reset, disabling a user and the `ADMIN_PASSWORD_RESET` recovery also end sessions.
+- Idempotency: `/api/auth/*` is never stored. A response carrying a token, password or secret is remembered only as done, so a retry with the same key answers 409 `{code: "already_done"}` (user create or reset: reset again to see a new password).
+- Public `POST /api/submissions`: only demo, contact, newsletter, career, partner and download (422 otherwise). 10 forms per address per 10 minutes and 5 per email per hour (429). A hidden `website` field filled in answers 201 and stores nothing. The site form can add that hidden field.
+- `GET /api/content` and `/api/content/{slug}`: gated items carry a teaser body (first 3 blocks) and `body_gated: true`. The list takes `offset`, defaults to `limit=1000` and returns `total`.
+- `POST /api/content/{slug}/unlock` works for any gated item and returns `{body, url?}`. It needs a download submission whose `resource_slug` is this slug and is less than 24 h old. `GET /api/content-access/{slug}` adds `body` for gated items. Frontend follow-up: after the form (and for an email access link), replace the teaser with the returned `body`, and call unlock for gated text without a file too.
+- `POST /api/admin/ops/outbox/{id}/retry`: 409 unless the item failed or is a dead letter.
+- SEO `/url`, `/keyword` and `/topics`: anyone but admins and editors gets the cached copy, or 403 "Not looked up yet" when nothing is cached.
+- Sol SSE: a provider failing mid-answer sends `{error, incomplete: true}` and the partial turn is saved with `incomplete: true`.
+- Sol control config gains `share_contact_details` (default false).
+
+Decisions
+- **Settings is now `none` by default for sales, editor, viewer and compliance.** It covers the ops outbox and runs, alert settings, the alert email log (`/notifications` moved from Dashboard to Settings), users and internal-traffic rules. `GET /api/admin/team` and `POST /api/admin/internal/this-browser` are open to all staff. Dashboard stays `view` because it holds each role's home page. An access setup an admin already saved keeps its saved values.
+- **Stored secrets** use `MARKHUB_SECRET_KEY`. Old values can go in `MARKHUB_SECRET_KEY_OLD`, and the `JWT_SECRET`-derived key is the last fallback. Secrets readable only by an older key are re-encrypted at start-up (in the ops process); a value no key can read is left untouched. `render.yaml` generates the new key.
+- **Sol privacy.** `privacy_mode` keeps its `any` default, so Sol keeps answering where no private provider is set up. Contact details are private by default instead: unless every provider that may answer is marked private or `share_contact_details` is on, the prompt names the saved fields without their values, and emails, phone numbers and the saved name are masked in the history and the message. Company and job title are business context and stay.
+- **Answer cache** keys on a hash of the knowledge content (ids, URLs, text), not the rebuild counter.
+- **LLM rest and health are per lane:** `sol` (default; also Sol's admin tests), `copilot` and `agents` (openers, reply labels, deep dives, grounding, the weekly summary). A model that is gone or out of its daily allowance (rest of an hour or more) rests in every lane. The Sol control screen shows the `sol` lane.
+- **Sol `llm_calls`** are sampled: one row per (provider, model, ok) per hour per process, which is enough for the model-shutdown watchdog and keeps Atlas small.
+- **tool_audit**: visitor chats write no route rows and no rows for successful reads; their writes and failures are still audited.
+- **Live Sol eval**: the server's `SOL_EVAL_KEY` (16+ characters) in `X-Sol-Eval-Key` skips the per-address hourly and daily limits (the per-session limit stays). A refusal test with an error is a failure, and a `security_pass_rate` gate of 1.0 is added.
+- **Visitor ingest** writes only the fields it computes, with compare-and-set on a new `rev` field (up to 5 attempts) and a per-visitor lock in the process. Events are stored only after the visitor update has won.
+- **Chat captures** count as a submission only when the conversation's email first arrives or changes. Later details update the profile without points (`record_submission(count=False)`). Bookings link the chat's visitor id.
+- **Human demotion** sets `stage_manual`. Score alone never promotes the lead again; a new demo, trial or contact form clears it. A manual MQL records `mql_product`.
+- **Migrations**: only starting one stays the owner's bulk-data control. Preview and cancel follow the migration role check (admin, editor).
+- **Promo codes**: a save keeps the server's `uses` and any `max_uses` the form didn't send. A `$inc` landing between the read and the write of one save can still be lost; that window is a few milliseconds.
+- **Outbox keys**: an atomic insert-if-missing plus a unique partial index `key_unique` (string keys only), replacing `key_1`. If older duplicates stop the unique index from building, the plain index is put back and a warning is logged. Only the index changes; no item is deleted. The Digiprise record outbox from BE4 is unchanged; its replay paths still reset items in place.
+- **Lifespan**: `server.py` uses a FastAPI lifespan in place of `on_event`. The e2e suites (`test_iteration2/3`, `test_solix_api`) read only `REACT_APP_BACKEND_URL` and `E2E_ADMIN_*`, with no `/app` paths.
