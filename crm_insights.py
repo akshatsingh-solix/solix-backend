@@ -115,6 +115,16 @@ def _owners(sc: dict, persona: Optional[str]) -> Optional[List[str]]:
     return None if sc["scope"] == "all" else sc["owners"]
 
 
+def _named_owners(sc: dict, owner: Optional[str], persona: Optional[str]) -> Optional[List[str]]:
+    """Quota names for one named rep, but only when that rep is inside the person's scope."""
+    if not owner:
+        return _owners(sc, persona)
+    allowed = _owners(sc, persona)
+    if allowed is not None and cm.name_key(owner) not in {cm.name_key(n) for n in allowed}:
+        return []
+    return [owner]
+
+
 def _months(start: str, end: str) -> List[str]:
     out, t = [], date.fromisoformat(start).replace(day=1)
     while t.isoformat() <= end:
@@ -212,7 +222,7 @@ async def pace_for(user: dict, persona: Optional[str] = None, period: Optional[s
     deals, sc = await scoped(user, persona, owner=owner)
     deals, excl = mx.clean(deals, TREND)
     s, e, label = resolve_period(period)
-    names = [owner] if owner else _owners(sc, persona)
+    names = _named_owners(sc, owner, persona)
     q_by, q_total = await quotas(s, e, names)
     won = mx.total(mx.won_in(deals, s, e))
     open_in = [d for d in mx.open_deals(deals) if mx.in_period(d, "close_date", s, e)]
@@ -462,7 +472,7 @@ async def get_forecast(user: dict = Depends(get_current_admin), period: Optional
     if family:
         deals = mx.apply(deals, {"family": [family]})
     s, e, label = resolve_period(period)
-    names = [owner] if owner else _owners(sc, None)
+    names = _named_owners(sc, owner, None)
     q_by, q_total = await quotas(s, e, names)
     open_in = [d for d in mx.open_deals(deals, opts) if mx.in_period(d, "close_date", s, e)]
     won_p = mx.won_in(deals, s, e)
