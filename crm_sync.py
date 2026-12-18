@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional, Tuple
 
@@ -437,10 +438,15 @@ async def webhook(request: Request, x_digiprise_signature: Optional[str] = Heade
     out: dict = {"duplicates": dup}
     for obj, recs in groups.items():
         out[obj] = await crm.ingest(obj, recs, source="webhook", relink_after=False)
-    for obj, rid in deleted:
-        res = await db[crm.COLL[obj]].update_one({"external_id": rid}, {"$set": {"in_source": False, "removed_at": now_iso()}})
+    import crm_links
+    for obj, rid in deleted:  # through the ID map, so a record claimed from a CSV row is found too
+        mid = await crm_links.resolve_external(obj, rid)
+        res = await db[crm.COLL[obj]].update_one({"id": mid}, {"$set": {"in_source": False, "removed_at": now_iso()}}) if mid else None
         out.setdefault("deleted", 0)
-        out["deleted"] += res.modified_count
+        out["deleted"] += res.modified_count if res else 0
+        if res and res.modified_count and obj == "deal":
+            await db.crm_deal_events.insert_one({"id": str(uuid.uuid4()), "deal_id": mid, "at": now_iso()[:10], "detected_at": now_iso(), "source": "webhook",
+                                                 "kind": "removed", "field": None})
     if groups or deleted:
         await crm.relink()
         cache.bump("crm")

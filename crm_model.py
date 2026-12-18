@@ -38,9 +38,11 @@ F = lambda key, label, type_="text", *aliases, critical=False: {"key": key, "lab
 FIELDS: Dict[str, List[dict]] = {
     "deal": [
         F("external_id", "Digiprise deal ID", "text", "Deal ID", "Record ID", "hs_object_id", "dealId", "deal_id", "id"),
-        F("name", "Deal name", "text", "Deal Name", "dealname", critical=True),
+        F("name", "Deal name", "text", "Deal Name", "dealname", "opportunityName", critical=True),
         F("stage_raw", "Stage", "text", "Deal Stage", "dealstage", "stage", critical=True),
-        F("pipeline", "Pipeline", "text", "Pipeline"),
+        F("pipeline", "Pipeline", "text", "Pipeline", "pipelineName"),
+        F("pipeline_id", "Digiprise pipeline ID", "text", "pipelineId", "Pipeline ID"),
+        F("stage_id", "Digiprise stage ID", "text", "stageId", "dealStageId", "Stage ID"),
         F("amount_raw", "Amount", "money", "Total Amount", "Amount", "amount", critical=True),
         F("amount_company_currency", "Amount in company currency", "money", "Amount in company currency", "amount_in_home_currency"),
         F("currency", "Currency", "text", "Currency Code", "deal_currency_code"),
@@ -56,7 +58,7 @@ FIELDS: Dict[str, List[dict]] = {
         F("forecast_category", "Forecast category", "text", "Forecast category", "hs_manual_forecast_category"),
         F("close_date", "Close date", "date", "Close Date", "closedate", critical=True),
         F("created_date", "Created", "date", "CreatedDate", "Create Date", "createdate", "created_at", critical=True),
-        F("last_modified", "Last modified", "date", "LastModifiedDate", "Last Modified Date", "hs_lastmodifieddate", "updated_at"),
+        F("last_modified", "Last modified", "date", "LastModifiedDate", "Last Modified Date", "hs_lastmodifieddate", "updated_at", "modifiedDate"),
         F("last_activity", "Last activity", "date", "LastActivityDate", "Last Activity Date", "notes_last_updated"),
         F("entered_stage_date", "In current stage since", "date", "Date entered current stage", "hs_date_entered_current_stage"),
         F("won_date", "Won on", "date", 'Date entered "Closed Won (S)"', "hs_closed_won_date"),
@@ -68,12 +70,16 @@ FIELDS: Dict[str, List[dict]] = {
         F("last_contacted", "Last contacted", "date", "Last Contacted"),
         F("days_to_close_raw", "Days to close", "number", "Days to close", "days_to_close"),
         F("time_in_stage_raw", "Time in current stage", "text", "Time in current stage"),
-        F("owner_raw", "Deal owner", "text", "Deal Owner", "hubspot_owner_id", "owner", "owner_name", critical=True),
+        F("owner_raw", "Deal owner", "text", "Deal Owner", "hubspot_owner_id", "owner", "owner_name", "opportunityOwner", critical=True),
+        F("owner_user_id", "Digiprise owner ID", "text", "ownerId", "ownerUserId", "Owner User Id", "Deal owner ID"),
         F("account_owner_raw", "Account owner", "text", "Account Owner"),
         F("closing_rep", "Closing rep", "text", "ClosingRep"),
         F("created_by", "Created by", "text", "CreatedBy", "Created By"),
         F("company_name", "Company", "text", "Associated Company", "company", "company_name", "associatedcompanyname", critical=True),
-        F("company_external_id", "Digiprise company ID", "text", "Associated Company ID", "associatedcompanyid", "company_id"),
+        F("company_external_id", "Digiprise company ID", "text", "Associated Company ID", "associatedcompanyid", "company_id", "companyId", "accountId",
+          "Associated Company IDs"),
+        F("contact_external_ids_raw", "Digiprise contact IDs", "text", "Associated Contact IDs", "Associated Contact ID", "associatedcontactids",
+          "contactIds", "contact_ids", "contactId"),
         F("contact_names_raw", "Contacts", "text", "contact", "Contact", "Associated Contact", "contacts"),
         F("contact_emails_raw", "Contact emails", "text", "Contact Email", "contact_email", "contact_emails"),
         F("contact_count", "Number of contacts", "number", "Number of Associated Contacts", "num_associated_contacts"),
@@ -86,7 +92,8 @@ FIELDS: Dict[str, List[dict]] = {
         F("postal_code", "Postal code", "text", "Postal Code"),
         F("territory_raw", "Sales territory", "text", "Sales Territory", "territory", "territory_owner"),
         F("team", "Sales team", "text", "HubSpot Team", "Team", "hubspot_team_id"),
-        F("source_raw", "Deal source", "text", "PrimaryDealSource", "Primary Deal Source", "deal_source"),
+        F("source_raw", "Deal source", "text", "PrimaryDealSource", "Primary Deal Source", "deal_source", "sourceName"),
+        F("lead_source_id", "Digiprise lead source ID", "text", "leadSourceId", "sourceId"),
         F("secondary_source", "Secondary source (marketing)", "text", "Secondary Deal Source (Marketing)"),
         F("marketing_influenced", "Marketing influenced", "text", "Marketing Influenced Deal"),
         F("heard_about", "How they heard about Solix", "text", "How did they hear about Solix?"),
@@ -129,9 +136,10 @@ FIELDS: Dict[str, List[dict]] = {
     "company": [
         F("external_id", "Digiprise company ID", "text", "Company ID", "Record ID", "hs_object_id", "companyId", "id"),
         F("name", "Company name", "text", "Company name", "Company Name", "name", critical=True),
-        F("domain_raw", "Domain", "text", "Company domain name", "Domain", "domain", critical=True),
+        F("domain_raw", "Domain", "text", "Company domain name", "Domain", "domain", "domainName", critical=True),
         F("website", "Website", "text", "Website URL", "website"),
         F("owner_raw", "Company owner", "text", "Company owner", "hubspot_owner_id", "owner", critical=True),
+        F("owner_user_id", "Digiprise owner ID", "text", "Owner User Id", "ownerUserId", "ownerId"),
         F("lifecycle_stage", "Lifecycle stage", "text", "Lifecycle Stage", "lifecyclestage"),
         F("type", "Type", "text", "Type", "type"),
         F("lead_status", "Lead status", "text", "Lead Status", "hs_lead_status"),
@@ -140,7 +148,7 @@ FIELDS: Dict[str, List[dict]] = {
         F("city", "City", "text", "City", "city"),
         F("postal_code", "Postal code", "text", "Postal Code", "zip"),
         F("time_zone", "Time zone", "text", "Time Zone"),
-        F("phone", "Phone", "text", "Phone Number", "phone"),
+        F("phone", "Phone", "text", "Phone Number", "phone", "phoneNumber"),
         F("employees", "Employees", "number", "Employees", "numberofemployees", critical=True),
         F("revenue_musd", "Annual revenue ($M)", "number", "Annual Revenue", "annualrevenue", critical=True),
         F("total_revenue", "Total revenue", "money", "Total Revenue", "total_revenue"),
@@ -177,8 +185,12 @@ FIELDS: Dict[str, List[dict]] = {
         F("mobile", "Mobile", "text", "Mobile Phone Number", "mobilephone"),
         F("title", "Job title", "text", "Job title", "Job Title", "jobtitle", critical=True),
         F("company_name", "Company", "text", "Company name", "Company (raw)", "company", critical=True),
+        F("company_external_id", "Digiprise company ID", "text", "Associated Company ID", "associatedcompanyid", "companyId", "company_id"),
         F("company_domain_raw", "Company domain", "text", "company_domain", "hs_email_domain"),
-        F("owner_raw", "Contact owner", "text", "Contact owner", "hubspot_owner_id", "owner", critical=True),
+        F("owner_raw", "Contact owner", "text", "Contact owner", "hubspot_owner_id", "owner", "contactOwner", critical=True),
+        F("owner_user_id", "Digiprise owner ID", "text", "ownerUserId", "Owner User Id", "ownerId"),
+        F("status_id", "Digiprise contact status ID", "text", "contactStatusId"),
+        F("source_id", "Digiprise contact source ID", "text", "contactSourceId"),
         F("company_owner_raw", "Company owner", "text", "company_owner"),
         F("lifecycle_stage", "Lifecycle stage", "text", "Lifecycle Stage", "lifecyclestage"),
         F("lead_status", "Lead status", "text", "Lead Status", "hs_lead_status"),
@@ -212,6 +224,7 @@ FIELDS: Dict[str, List[dict]] = {
         F("in_sequence", "In a sequence", "text", "Currently in Sequence"),
         F("bounce_reason", "Hard bounce reason", "text", "Email hard bounce reason"),
         F("deleted_flag", "Deleted in Digiprise", "text", "IS_DELETED"),
+        F("active_flag", "Active", "text", "Active"),
         F("message", "Last message", "longtext", "Chat_Message"),
     ],
 }
@@ -350,22 +363,107 @@ def duration_days(v) -> Optional[float]:
     return number(v)
 
 
+def _fold(s: Optional[str]) -> str:
+    """NFKC, lower case, accents off Latin letters only (so 'Müller' == 'muller' while Japanese kana keep their marks)."""
+    t = unicodedata.normalize("NFKC", s or "")
+    out = []
+    for ch in unicodedata.normalize("NFD", t):
+        if unicodedata.combining(ch) and out and out[-1].isascii():
+            continue
+        out.append(ch)
+    return unicodedata.normalize("NFKC", "".join(out)).lower()
+
+
 def name_key(s: Optional[str]) -> str:
+    """Lower case, punctuation to spaces, letters of every script kept ('山田 太郎' stays '山田 太郎', not '')."""
+    t = _fold(s)
+    return re.sub(r"\s+", " ", re.sub(r"[^\w ]|_", " ", t)).strip()
+
+
+# Legal forms, stripped only at the end of a name ("Acme Holdings Inc." -> "acme holdings"). Generic words such as
+# group, holdings or company are part of the name: "Apex Group" and "Apex" are different companies.
+_LEGAL_END = {"inc", "incorporated", "llc", "l l c", "ltd", "limited", "corp", "corporation", "co", "plc", "gmbh", "ag", "sa", "s a", "bv", "b v",
+              "nv", "n v", "pvt", "private", "pty", "lp", "llp", "srl", "s r l", "spa", "s p a", "sas", "sarl", "kk", "k k", "oy", "ab", "as", "a s",
+              "aps", "bhd", "sdn", "tbk", "pte", "sl", "s l", "sro", "kft", "zrt", "doo", "ltda", "s de rl", "de cv", "sa de cv", "kgaa", "kg",
+              "株式会社", "有限会社", "合同会社", "(株)", "㈱"}
+_LEGAL_START = {"株式会社", "有限会社", "合同会社", "㈱"}
+
+
+def company_key(name: Optional[str]) -> str:
+    """'The Raley's Companies, Inc.' -> "raleys companies": NFKC, punctuation off, a leading 'the' and legal forms at the
+    end stripped. Never empty when the name has any letter: a name made only of legal words keeps them, and Japanese
+    names are kept as written."""
+    raw = _fold((name or "").replace("'", "").replace("’", ""))
+    raw = raw.replace("&", " and ")
+    for lead in _LEGAL_START:  # 株式会社日立製作所 -> 日立製作所
+        if raw.startswith(lead) and len(raw) > len(lead):
+            raw = raw[len(lead):]
+        if raw.endswith(lead) and len(raw) > len(lead):
+            raw = raw[: -len(lead)]
+    base = name_key(raw)
+    if not base:
+        return ""
+    words = base.split(" ")
+    if len(words) > 1 and words[0] == "the":
+        words = words[1:]
+    changed = True
+    while changed and len(words) > 1:
+        changed = False
+        for n in (3, 2, 1):  # "sa de cv", "s a", "inc"
+            if len(words) > n and " ".join(words[-n:]) in _LEGAL_END:
+                words = words[:-n]
+                changed = True
+                break
+    return " ".join(words) or base
+
+
+# Second-level labels under which a country registry sells names (example.co.uk, ato.gov.au, docomo.ne.jp, scb.co.th).
+_SLD = {"co", "com", "net", "org", "gov", "edu", "ac", "or", "ne", "go", "gob", "gouv", "mil", "nic", "ltd", "plc", "sch", "govt", "info", "biz",
+        "int", "res", "gen", "firm", "ind", "lg", "ed", "gr", "ad", "nhs", "police", "mod", "law", "med", "web", "nom", "per", "tm", "asso",
+        "edu", "gv", "go", "re", "in"}
+# Public suffixes that are not "<sld>.<cc>" (from the Public Suffix List).
+_SUFFIXES = {"co.uk", "com.au", "gov.au", "net.au", "org.au", "edu.au", "co.jp", "ne.jp", "or.jp", "go.jp", "ac.jp", "ad.jp", "ed.jp", "gr.jp",
+             "lg.jp", "co.th", "go.th", "ac.th", "in.th", "or.th", "com.vn", "gov.vn", "edu.vn", "com.cn", "gov.cn", "edu.cn", "net.cn", "org.cn",
+             "com.hk", "gov.hk", "com.tw", "gov.tw", "co.kr", "go.kr", "or.kr", "ac.kr", "co.in", "gov.in", "nic.in", "org.in", "ac.in", "net.in",
+             "res.in", "com.br", "gov.br", "com.mx", "gob.mx", "co.za", "gov.za", "com.sa", "gov.sa", "com.sg", "gov.sg", "edu.sg", "co.nz",
+             "govt.nz", "com.my", "gov.my", "co.id", "go.id", "com.tr", "gov.tr", "com.ng", "gov.ng", "co.zw", "org.zw", "com.ph", "gov.ph",
+             "com.pk", "gov.pk", "com.eg", "gov.eg", "com.ar", "gob.ar", "com.co", "gov.co", "gob.pe", "com.pe", "co.il", "gov.il", "ac.il",
+             "com.qa", "gov.qa", "gov.ae", "co.ae", "com.kw", "gov.kw", "com.bh", "gov.bh", "com.om", "gov.om", "co.ke", "go.ke", "gov.lk",
+             "com.bd", "gov.bd", "ac.uk", "gov.uk", "org.uk", "nhs.uk", "police.uk", "ltd.uk", "plc.uk", "me.uk", "net.uk", "sch.uk", "gv.at",
+             "co.at", "or.at", "gouv.fr", "asso.fr", "com.es", "gob.es", "org.es", "com.pl", "gov.pl", "com.ua", "gov.ua", "com.ru", "co.it",
+             "gov.it", "edu.it", "com.gr", "gov.gr", "com.pt", "gov.pt", "com.cy", "gov.cy", "com.mt", "gov.mt", "co.uz", "com.kz", "gov.kz"}
+
+
+# How older imports keyed records (ASCII only, legal words stripped anywhere). Used only to find records stored that way.
+_LEGACY_LEGAL = re.compile(r"\b(inc|incorporated|llc|l l c|ltd|limited|corp|corporation|co|plc|gmbh|ag|sa|s a|bv|b v|nv|pvt|private|pty|lp|llp|"
+                           r"the|company|holdings?|group)\b")
+
+
+def _legacy_name_key(s: Optional[str]) -> str:
     t = unicodedata.normalize("NFKD", s or "")
     t = "".join(ch for ch in t if not unicodedata.combining(ch)).lower()
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]", " ", t)).strip()
 
 
-_LEGAL = re.compile(r"\b(inc|incorporated|llc|l l c|ltd|limited|corp|corporation|co|plc|gmbh|ag|sa|s a|bv|b v|nv|pvt|private|pty|lp|llp|"
-                    r"the|company|holdings?|group)\b")
-
-
-def company_key(name: Optional[str]) -> str:
-    """'The Raley's Companies, Inc.' and "raleys" -> one key, for matching deals to companies by name."""
-    k = name_key((name or "").replace("&", " and ").replace("'", ""))
+def legacy_company_key(name: Optional[str]) -> str:
+    k = _legacy_name_key((name or "").replace("&", " and ").replace("'", ""))
     k = re.sub(r"\band\b", " ", k)
-    k = _LEGAL.sub(" ", k)
-    return re.sub(r"\s+", " ", k).strip()
+    return re.sub(r"\s+", " ", _LEGACY_LEGAL.sub(" ", k)).strip()
+
+
+def legacy_contact_key(name: Optional[str], company_name: Optional[str]) -> Optional[str]:
+    nk = _legacy_name_key(name)
+    return f"np:{fingerprint(nk, legacy_company_key(company_name))}" if nk else None
+
+
+def registrable(host: str) -> str:
+    """The registrable domain of a host name, public-suffix aware ('a.b.ato.gov.au' -> 'ato.gov.au')."""
+    parts = host.split(".")
+    if len(parts) >= 3:
+        last2 = ".".join(parts[-2:])
+        if last2 in _SUFFIXES or (len(parts[-1]) == 2 and parts[-2] in _SLD):
+            return ".".join(parts[-3:])
+    return ".".join(parts[-2:])
 
 
 def domain_of(value: Optional[str]) -> Optional[str]:
@@ -374,15 +472,36 @@ def domain_of(value: Optional[str]) -> Optional[str]:
     v = str(value).strip().lower()
     v = v.split("@")[-1]
     v = re.sub(r"^[a-z]+://", "", v).split("/")[0].split(":")[0].split("?")[0]
-    v = re.sub(r"^www\d?\.", "", v)
+    v = re.sub(r"^www\d?\.", "", v).strip(".")
     if not v or "." not in v or " " in v:
         return None
-    parts = v.split(".")
-    two_level = {"co.uk", "com.au", "co.in", "co.jp", "com.br", "com.sg", "co.nz", "org.uk", "ac.uk", "gov.uk", "com.mx", "co.za", "com.sa",
-                 "co.zw", "org.zw", "com.ng", "com.my", "co.id", "com.tr", "com.cn", "com.hk", "co.kr", "gov.in", "nic.in", "org.in", "ac.in"}
-    if len(parts) >= 3 and ".".join(parts[-2:]) in two_level:
-        return ".".join(parts[-3:])
-    return ".".join(parts[-2:])
+    reg = registrable(v)
+    if reg in _SUFFIXES:  # a bare public suffix ("gov.au") is not anybody's domain
+        return None
+    return reg
+
+
+# Free mail, worldwide: an address here says nothing about the person's company. scoring.FREE_EMAIL_DOMAINS plus
+# regional providers; admins add more in Settings (crm `free_mail_extra`).
+FREE_MAIL = {
+    "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.uk", "yahoo.co.in", "yahoo.co.jp", "yahoo.fr", "yahoo.de", "yahoo.es", "yahoo.it",
+    "yahoo.com.au", "yahoo.com.sg", "yahoo.com.br", "yahoo.ca", "ymail.com", "rocketmail.com", "hotmail.com", "hotmail.co.uk", "hotmail.fr",
+    "hotmail.de", "hotmail.it", "outlook.com", "outlook.jp", "live.com", "live.co.uk", "live.jp", "msn.com", "aol.com", "icloud.com", "me.com",
+    "mac.com", "proton.me", "protonmail.com", "pm.me", "gmx.com", "gmx.de", "gmx.net", "web.de", "mail.com", "yandex.com", "yandex.ru", "mail.ru",
+    "zoho.com", "rediffmail.com", "qq.com", "163.com", "126.com", "sina.com", "sina.cn", "sohu.com", "yeah.net", "aliyun.com", "foxmail.com",
+    "free.fr", "orange.fr", "laposte.net", "wanadoo.fr", "sfr.fr", "libero.it", "virgilio.it", "tiscali.it", "t-online.de", "freenet.de",
+    "docomo.ne.jp", "ezweb.ne.jp", "au.com", "softbank.ne.jp", "i.softbank.jp", "nifty.com", "biglobe.ne.jp", "ocn.ne.jp", "naver.com",
+    "hanmail.net", "daum.net", "nate.com", "kakao.com", "seznam.cz", "wp.pl", "o2.pl", "interia.pl", "onet.pl", "bol.com.br", "uol.com.br",
+    "terra.com.br", "btinternet.com", "sky.com", "comcast.net", "verizon.net", "att.net", "sbcglobal.net", "bellsouth.net", "cox.net",
+    "shaw.ca", "rogers.com", "bigpond.com", "optusnet.com.au", "xtra.co.nz", "tutanota.com", "hey.com", "fastmail.com", "inbox.com",
+}
+
+
+def is_free_mail(domain: Optional[str], extra: Iterable[str] = ()) -> bool:
+    if not domain:
+        return False
+    d = domain.lower()
+    return d in FREE_MAIL or d in set(extra or ())
 
 
 def email(v) -> Optional[str]:
@@ -628,14 +747,60 @@ def read_row(obj: str, row: dict, mapping: Dict[str, str], keep_extra: int = 40)
     return out, extra
 
 
+def contact_names(raw: Optional[str]) -> List[str]:
+    """'Jane Buyer, Raj Kumar; Ann / Bo' -> four names. Junk ('.', '-') is dropped."""
+    if blank(raw):
+        return []
+    out = [n for n in (text(p, 80) for p in re.split(r"[;,/\n]", str(raw))) if n and name_key(n) and not blank(n)]
+    return list(dict.fromkeys(out))
+
+
+def id_list(raw) -> List[str]:
+    """Digiprise ID columns: '101;102', '[101, 102]', 101 -> ['101', '102']."""
+    if raw is None:
+        return []
+    if isinstance(raw, (list, tuple)):
+        parts = [str(p) for p in raw]
+    else:
+        parts = re.split(r"[;,|\s\[\]]+", str(raw))
+    out = []
+    for p in parts:
+        p = p.strip().strip("'\"")
+        if p and not blank(p):
+            p = p[:-2] if re.fullmatch(r"\d+\.0", p) else p
+            out.append(p)
+    return list(dict.fromkeys(out))
+
+
 def fingerprint(*parts) -> str:
     return hashlib.sha1("|".join(str(p or "") for p in parts).encode()).hexdigest()[:20]
 
 
 def deal_match_key(d: dict) -> str:
-    """Deal exports carry no ID: name + company + created date identify a deal across exports. An API deal is matched
-    once on this key and then keeps its Digiprise ID."""
-    return fingerprint(name_key(d.get("name")), company_key(d.get("company_name")), d.get("created_date"))
+    """Deal exports carry no ID: the deal's name and created date find it again across exports. The company is left out
+    on purpose (a re-spelled company must not split a deal); when several deals share name and date, amount, account,
+    owner and close date choose between them (crm_links.resolve). An API deal is matched once and keeps its ID."""
+    return fingerprint(name_key(d.get("name")), d.get("created_date"))
+
+
+def fingerprints(obj: str, n: dict) -> List[str]:
+    """Fuzzy keys used only to find candidates for a record, never as its identity."""
+    out = []
+    if obj == "deal":
+        if n.get("name"):
+            out.append("dn:" + deal_match_key(n))
+    elif obj == "company":
+        if n.get("domain"):
+            out.append("dom:" + n["domain"])
+        if n.get("key"):
+            out.append("name:" + n["key"])
+    else:
+        if n.get("email"):
+            out.append("email:" + n["email"])
+        nk = name_key(n.get("name"))
+        if nk:
+            out.append("np:" + fingerprint(nk, n.get("company_key") or "", re.sub(r"\D", "", n.get("phone") or "")[-8:]))
+    return out
 
 
 def _quality(rec: dict, obj: str) -> Tuple[List[str], str]:
@@ -678,7 +843,9 @@ def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[
     d["region"] = region(d.get("region_raw"), d["country"])
     d["sub_region"] = text(d.get("region_raw"), 60)
     d["territory"] = text(d.get("territory_raw"), 60)
-    d["contact_names"] = [n for n in (text(p, 80) for p in re.split(r"[;\n]", d.get("contact_names_raw") or "")) if n and name_key(n)]
+    d["contact_names"] = contact_names(d.get("contact_names_raw"))
+    d["contact_external_ids"] = id_list(d.get("contact_external_ids_raw"))
+    d["company_external_id"] = (id_list(d.get("company_external_id")) or [None])[0]
     d["contact_emails"] = [e for e in (email(p) for p in re.split(r"[;,\s]", d.get("contact_emails_raw") or "")) if e]
     # Days in the current stage, from the date the deal entered it. Digiprise's own "time in current stage" counter
     # is unreliable in old exports (values past 13,000 days), so it is only used when no entry date exists.
@@ -738,7 +905,8 @@ def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[
         warnings.append("Unusually large amount: please check")
     d["warnings"] = warnings
     d["stalled"] = st["key"] == "stalled" or bool(st["group"] == "open" and d["days_in_stage"] and d["days_in_stage"] > 120)
-    for k in ("amount_raw", "probability_raw", "contact_names_raw", "contact_emails_raw", "time_in_stage_raw", "days_to_close_raw", "products_raw"):
+    for k in ("amount_raw", "probability_raw", "contact_names_raw", "contact_emails_raw", "time_in_stage_raw", "days_to_close_raw", "products_raw",
+              "contact_external_ids_raw"):
         d.pop(k, None)
     return d
 
@@ -774,7 +942,8 @@ def normalise_contact(raw: dict, *, aliases: Optional[Dict[str, str]] = None, **
     c["region"] = region(c.pop("region_raw", None), c["country"])
     if not c.get("name"):
         c["name"] = " ".join(p for p in (c.get("first_name"), c.get("last_name")) if p) or None
-    c["deleted"] = name_key(c.pop("deleted_flag", None)) == "true"
+    c["deleted"] = name_key(c.pop("deleted_flag", None)) in ("true", "yes", "1")
+    c["inactive"] = name_key(c.pop("active_flag", None)) in ("false", "no", "0", "inactive")
     c["gaps"], c["quality"] = _quality({**c, "email_raw": c.get("email"), "owner_raw": c.get("owner"), "country_raw": c.get("country")}, "contact")
     c["legacy"] = bool(c.get("created_date") and c["created_date"] < LEGACY_BEFORE)
     return c

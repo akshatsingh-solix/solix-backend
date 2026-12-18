@@ -230,6 +230,8 @@ import crm_sync  # noqa: E402
 import core  # noqa: E402 - the owner's core controls
 app.include_router(crm_sync.router)  # before crm.router: /crm/connection must not match /crm/{...}
 app.include_router(crm_sync.public)
+import crm_links  # noqa: E402 - accounts, companies, contacts, links, Needs linking and link repair (before crm.router)
+app.include_router(crm_links.router)
 app.include_router(crm.router)
 import storage  # noqa: E402
 app.include_router(storage.router)
