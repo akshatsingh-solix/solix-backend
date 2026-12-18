@@ -302,12 +302,14 @@ _NOT_STORED_WHEN_BLANK_EXEMPT = ("id", "match_key", "in_source")
 
 
 # Fields of the export MarkHub doesn't use. They stay in Digiprise; storing them would fill the database (storage.py).
+# Accounts and contacts don't keep their fingerprints either: they are worked out from the record when needed
+# (cm.fingerprints), and on the export of 16 Dec 2026 they were 15 MB of 190,000 records. Deals keep theirs.
 NOT_STORED = {
     "company": {"extra", "description", "first_seen_at", "synced_at", "import_id", "source", "record_source", "last_modified", "time_zone",
-                "buying_role_contacts", "website", "city", "zip", "phone", "contact_count_source", "open_deals_source", "health_notes"},
+                "buying_role_contacts", "website", "city", "zip", "phone", "contact_count_source", "open_deals_source", "health_notes", "fingerprints"},
     "contact": {"extra", "first_seen_at", "synced_at", "import_id", "source", "record_source", "first_name", "middle_name", "company_open_opportunities",
                 "company_owner", "company_linkedin", "company_revenue", "company_hq", "mobile", "phone", "message", "city", "zip", "bounce_reason",
-                "last_modified"},
+                "last_modified", "fingerprints"},
     "deal": {"extra"},
 }
 
@@ -1174,11 +1176,14 @@ def _open_csv(path: str):
     fh = open(path, "r", encoding="utf-8-sig", errors="replace", newline="")
     sample = fh.read(65536)
     fh.seek(0)
+    # Only the delimiter is guessed, from the header line. The rest stays the standard CSV dialect: on a header line the
+    # sniffer guesses doublequote=False, and then every value holding "" (an escaped quote) ends the field early and
+    # splits the row (the company export of 16 Dec 2026 read 1,173 rows too many, the contact export 4,497).
     try:
-        dialect = csv.Sniffer().sniff(sample.split("\n", 1)[0], delimiters=",;\t")
+        delimiter = csv.Sniffer().sniff(sample.split("\n", 1)[0], delimiters=",;\t").delimiter
     except csv.Error:
-        dialect = csv.excel
-    return fh, csv.DictReader(fh, dialect=dialect)
+        delimiter = ","
+    return fh, csv.DictReader(fh, dialect=csv.excel, delimiter=delimiter)
 
 
 def preview_file(path: str, obj: Optional[str] = None, overrides: Optional[dict] = None) -> dict:

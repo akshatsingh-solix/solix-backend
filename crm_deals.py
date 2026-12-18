@@ -196,7 +196,11 @@ def apply_inference(d: dict, ctx: Ctx, pipeline: Optional[dict]) -> dict:
     else:
         d["lines"] = []
         d["source_amount"] = None
-        d["product_review"] = "pending"
+        # A lost or no-opportunity deal with no amount has no value to split and no number a review would change: its
+        # proposal stays on the deal, out of the Needs product lines queue (on the export of 16 Dec 2026, about a third
+        # of the queue). It comes back if the deal is reopened or gets an amount.
+        closed_empty = d.get("stage_group") in ("lost", "no_opp") and not (src or 0) > 0
+        d["product_review"] = None if closed_empty else "pending"
         d["product_proposal"] = lines or None
     d["product_flags"] = (r["flags"] + (["Value split between several products: check the values"] if applicable and not r["auto"] else []))[:6] \
         if d["product_review"] == "pending" else []

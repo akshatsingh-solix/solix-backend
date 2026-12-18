@@ -187,7 +187,8 @@ FIELDS: Dict[str, List[dict]] = {
         F("title", "Job title", "text", "Job title", "Job Title", "jobtitle", critical=True),
         F("company_name", "Company", "text", "Company name", "Company (raw)", "company", critical=True),
         F("company_external_id", "Digiprise company ID", "text", "Associated Company ID", "associatedcompanyid", "companyId", "company_id"),
-        F("company_domain_raw", "Company domain", "text", "company_domain", "hs_email_domain"),
+        F("company_domain_raw", "Company domain", "text", "company_domain"),
+        F("email_domain_raw", "Email domain", "text", "hs_email_domain"),
         F("owner_raw", "Contact owner", "text", "Contact owner", "hubspot_owner_id", "owner", "contactOwner", critical=True),
         F("owner_user_id", "Digiprise owner ID", "text", "ownerUserId", "Owner User Id", "ownerId"),
         F("status_id", "Digiprise contact status ID", "text", "contactStatusId"),
@@ -211,6 +212,7 @@ FIELDS: Dict[str, List[dict]] = {
         F("record_source", "Record source", "text", "Record source", "Data Source"),
         F("lead_source", "Lead source", "text", "LEAD_SOURCE", "Latest Traffic Source"),
         F("created_date", "Created", "date", "Create Date", "createdate"),
+        F("last_modified", "Last modified", "date", "lastmodifieddate", "Last Modified Date", "hs_lastmodifieddate", "modifiedDate"),
         F("last_activity", "Last activity", "date", "Last Activity Date", "notes_last_updated"),
         F("last_engagement", "Last engagement", "date", "Last Engagement Date"),
         F("last_email", "Last email sent", "date", "hs_email_last_send_date", "lastemaildate"),
@@ -745,6 +747,17 @@ def deal_type(raw: Optional[str]) -> str:
     return "Other"
 
 
+# Digiprise's own DealType values (and the old spellings of them). Anything else was typed by hand ("20 TB storage",
+# "Joint with <partner>", "Direct"): it still gets the nearest type, and the deal is flagged so someone checks it.
+_DEAL_TYPES_KNOWN = {"net new prospect", "net new customer", "existing customer services only", "existing customer upsell cross sell",
+                     "existing customer renewal", "new business", "upsell", "cross sell", "upsell cross sell", "renewal", "services"}
+
+
+def deal_type_needs_check(raw: Optional[str]) -> bool:
+    k = name_key(raw)
+    return bool(k) and k not in _DEAL_TYPES_KNOWN
+
+
 def deal_source(raw: Optional[str]) -> str:
     k = name_key(raw)
     if not k:
@@ -769,6 +782,12 @@ OWNER_ALIASES = {
     "annsophie p": "Ann-Sophie Pauli", "matt long": "Matt Long", "samit mandal": "Samit Mandal", "hameed hemmat": "Hameed Hemmat",
     "keith lee": "Keith Lee", "alan schneider": "Alan Schneider", "russ puryear": "Russ Puryear",
 }
+
+
+def is_user_id(v) -> bool:
+    """A Digiprise user ID ('1042', 'U-77', 'PREP'): one token. A person's name or email in an ID column
+    ('Pat Rep', 'Pat Rep (Deactivated User)', 'pat@example.com') is not one."""
+    return bool(re.fullmatch(r"[A-Za-z0-9_\-:.]{1,64}", str(v or "").strip()))
 
 
 def owner_name(raw: Optional[str], aliases: Optional[Dict[str, str]] = None) -> Tuple[Optional[str], bool]:
@@ -824,7 +843,8 @@ def contact_names(raw: Optional[str]) -> List[str]:
     """'Jane Buyer, Raj Kumar; Ann / Bo' -> four names. Junk ('.', '-') is dropped."""
     if blank(raw):
         return []
-    out = [n for n in (text(p, 80) for p in re.split(r"[;,/\n]", str(raw))) if n and name_key(n) and not blank(n)]
+    out = [n for n in (text(p, 80) for p in re.split(r"[;,/\n]", str(raw)))
+           if n and name_key(n) and not blank(n) and any(ch.isalpha() for ch in n)]  # '― ―' or '...' is not a name
     return list(dict.fromkeys(out))
 
 
@@ -918,6 +938,7 @@ def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[
     d["product_families"] = sorted({product_family(p) for p in d["products"]}) or []
     d["forecast_category"] = forecast_category(d.get("forecast_category"))
     d["deal_type"] = deal_type(d.get("deal_type_raw"))
+    d["deal_type_check"] = deal_type_needs_check(d.get("deal_type_raw")) or None
     d["source"] = deal_source(d.get("source_raw"))
     d["country"] = country(d.get("country_raw"))
     d["region"] = region(d.get("region_raw"), d["country"])
@@ -966,6 +987,8 @@ def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[
     cd = d.get("close_date")
     if cd and cd > "2035-12-31":
         warnings.append(f"Close date {cd} looks like a placeholder")
+    if d["deal_type_check"]:
+        warnings.append(f"Deal type \u201c{text(d.get('deal_type_raw'), 60)}\u201d is not one of Digiprise's types: shown as {d['deal_type']}, please check")
     if st["group"] == "won" and amount in (None, 0):
         warnings.append("Won with no amount recorded")
     if st["group"] == "open" and cd and cd < today:
@@ -1012,6 +1035,9 @@ def normalise_contact(raw: dict, *, aliases: Optional[Dict[str, str]] = None, le
     c = dict(raw)
     c["email"] = email(c.pop("email_raw", None))
     c["email_domain"] = domain_of(c["email"]) if c["email"] else None
+    alt = domain_of(c.pop("email_domain_raw", None))
+    if not c["email_domain"] and alt:  # the export's own email-domain column, for a contact whose email is missing or unreadable
+        c["email_domain"] = alt
     c["company_domain"] = domain_of(c.pop("company_domain_raw", None))
     c["company_key"] = company_key(c.get("company_name"))
     if c.get("company_name") and name_key(c["company_name"]) in ("n a", ""):

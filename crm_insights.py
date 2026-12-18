@@ -759,6 +759,8 @@ async def data_health(user: dict = Depends(get_current_admin)):
         item("inactive_owner", "Deals whose owner is no longer active", sum(1 for d in deals if not d.get("owner_active", True)), False,
              ("Reassign owners", "/admin/crm/pipeline?owner_active=false")),
         item("no_stage", "Deals with no stage", excl.get("no_stage", 0), False, ("Set a stage", "/admin/crm/pipeline?stage_group=review")),
+        item("deal_type_check", "Deals with a hand-typed deal type", sum(1 for d in deals if d.get("deal_type_check")), False,
+             ("Check deal types", "/admin/crm/pipeline?deal_type=Other")),
     ]
     return {"items": items, "deals": len(deals), "quality": mx.quality(deals, excl, ph), "as_of": now_iso()}
 

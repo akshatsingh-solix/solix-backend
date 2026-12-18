@@ -603,25 +603,46 @@ async def load_maps() -> Maps:
     return Maps(owners, list(pipelines), refs, await crm.people_map())
 
 
+SEED_SHARE = 0.8  # an ID is paired with an owner's name only when that name is on at least this share of its records
+
+
 async def seed_owner_map() -> int:
-    """Owner map from what the exports already say: each Digiprise USERID next to the owner's name (companies carry
-    both). A name that is a MarkHub person gets their email. Entries someone edited are never changed."""
+    """Owner map from what the exports already say. Two kinds of value arrive in an owner-ID column:
+    - a real ID (no spaces: '1042', 'u-77'): paired with the owner name most often next to it, but only when that name is on
+      at least SEED_SHARE of its records. The company export of 16 Dec 2026 shows why: its 'Owner User Id' disagrees with
+      'Company owner' on 99% of rows, so a majority vote would map people to the wrong person;
+    - a person's name or email ('Pat Rep', 'Pat Rep (Deactivated User)'): that person, never the record's other owner field.
+    A name that is a MarkHub person gets their email. Entries someone edited are never changed."""
     import crm
     db = _db()
     people = await crm.people_map()
     pairs: Counter = Counter()
+    named: Counter = Counter()
     for coll in ("crm_companies", "crm_contacts", "crm_deals"):
-        async for r in db[coll].aggregate([{"$match": {"owner_user_id": {"$nin": [None, ""]}, "owner": {"$nin": [None, ""]}}},
+        async for r in db[coll].aggregate([{"$match": {"owner_user_id": {"$nin": [None, ""]}}},
                                            {"$group": {"_id": {"u": "$owner_user_id", "n": "$owner"}, "c": {"$sum": 1}}}]):
-            pairs[(str(r["_id"]["u"]), r["_id"]["n"])] += r["c"]
+            u = str(r["_id"]["u"]).strip()
+            if not cm.is_user_id(u):
+                named[u] += r["c"]
+            elif r["_id"].get("n"):
+                pairs[(u, r["_id"]["n"])] += r["c"]
+    totals: Counter = Counter()
     best: Dict[str, Tuple[str, int]] = {}
     for (u, n), c in pairs.items():
+        totals[u] += c
         if u not in best or c > best[u][1]:
             best[u] = (n, c)
     added = 0
-    for u, (n, _c) in best.items():
+    for u, (n, c) in best.items():
+        if c < SEED_SHARE * totals[u]:
+            continue  # the records disagree about who this ID is: left for a person to map
         p = crm.person_for(n, people)
         added += await _upsert_owner(u, n, (p or {}).get("email"), "csv")
+    for u in named:
+        e = cm.email(u)
+        n = None if e else cm.owner_name(u)[0]
+        p = (await crm.person_by_email(e)) if e else crm.person_for(n, people)
+        added += await _upsert_owner(u, (p or {}).get("name") or n, e or (p or {}).get("email"), "csv")
     return added
 
 

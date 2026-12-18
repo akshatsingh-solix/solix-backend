@@ -138,6 +138,8 @@ class Resolver:
         db = _db()
         obj = self.obj
         self.batch_new = []
+        self._new_ids: set = set()
+        self._pool: Dict[str, List[Tuple[int, dict]]] = defaultdict(list)  # match key -> (pool position, candidate)
         exts = {r["external_id"] for r in rows if r.get("external_id")}
         ext_map: Dict[str, str] = {}
         if exts:
@@ -181,6 +183,9 @@ class Resolver:
                 legacy_ext.setdefault(d["external_id"], d["id"])
         out = []
         deal_idx = await self._deals() if obj == "deal" else None
+        if obj != "deal":
+            for d in docs.values():
+                self._add_pool(d)
         for r in rows:
             ext = r.get("external_id")
             target, claimed, basis = None, False, "id"
@@ -206,6 +211,9 @@ class Resolver:
             if not target:
                 target = _id()
                 self.batch_new.append((target, r))
+                self._new_ids.add(target)
+                if obj != "deal":
+                    self._add_pool({**r, "id": target})
                 if ext:
                     (self.repoint if ext in stale else self.ext_writes).append((ext, target, self.claimed_by))
                 if obj == "deal":
@@ -214,7 +222,7 @@ class Resolver:
                 out.append({"id": target, "old": None, "dup": False, "claimed": False, "new": True, "basis": "new"})
             else:
                 out.append({"id": target, "old": docs.get(target), "dup": target in self.touched and obj != "deal", "claimed": claimed,
-                            "new": target in {i for i, _ in self.batch_new}, "basis": basis, "ambiguous": self.ambiguous > amb0})
+                            "new": target in self._new_ids, "basis": basis, "ambiguous": self.ambiguous > amb0})
             if obj == "deal":
                 self.used.add(target)
             self.touched.add(target)
@@ -247,12 +255,13 @@ class Resolver:
                 elif _bucket(c.get("amount")) == _bucket(r.get("amount")):
                     s += 1
                 s += sum(1 for k in ("company_key", "owner", "close_date", "stage") if c.get(k) and c.get(k) == r.get(k))
+                if c.get("name") == r.get("name"):
+                    s += 2  # twins spelled differently ('ACME - Archive', 'Acme Archive'): each row keeps its own deal
                 return s
             ranked = sorted(cands, key=lambda c: (-score(c), c["id"]))
             if score(ranked[0]) == score(ranked[1]):
                 self.ambiguous += 1  # identical twins: any stable choice gives the same result
             return ranked[0]["id"]
-        pool = list(docs.values()) + [{**n, "id": i} for i, n in self.batch_new]
         if obj == "company":
             def same(c):
                 if c.get("merged_into") or (ext and c.get("external_id") and c["external_id"] != ext):
@@ -261,8 +270,8 @@ class Resolver:
                     return False
                 if r.get("domain"):
                     return c.get("domain") == r["domain"]
-                return cm.company_key(c.get("name")) == r.get("key")
-            cands = [c for c in pool if same(c)]
+                return c["_key"] == r.get("key")
+            cands = [c for c in self._candidates(["d:" + r["domain"]] if r.get("domain") else ["k:" + (r.get("key") or "")]) if same(c)]
             cands.sort(key=lambda c: (cm.name_key(c.get("name")) != cm.name_key(r.get("name")), c.get("country") != r.get("country"),
                                       _placeholder(c), c.get("first_seen_at") or ""))
         else:
@@ -273,10 +282,31 @@ class Resolver:
                     return False
                 if r.get("email"):
                     return c.get("email") == r["email"]
-                return not c.get("email") and (c.get("match_key") in fps or bool(set(c.get("fingerprints") or []) & fps)
-                                               or set(_np_keys(c)) & fps)
-            cands = [c for c in pool if same(c)]
+                return not c.get("email") and bool(c["_fps"] & fps)
+            cands = [c for c in self._candidates(["e:" + r["email"]] if r.get("email") else ["f:" + f for f in fps]) if same(c)]
         return cands[0]["id"] if cands else None
+
+    def _add_pool(self, c: dict) -> None:
+        """Index one candidate (a stored record of this batch, or a row new in this run) by the keys _fuzzy matches on."""
+        pos = len(self._pool["#"])
+        self._pool["#"].append((pos, c))
+        if self.obj == "company":
+            c = {**c, "_key": cm.company_key(c.get("name"))}
+            keys = ["k:" + c["_key"]] + (["d:" + c["domain"]] if c.get("domain") else [])
+        else:
+            fps = set() if c.get("email") else ({c.get("match_key")} | set(c.get("fingerprints") or []) | set(_np_keys(c))) - {None}
+            c = {**c, "_fps": fps}
+            keys = (["e:" + c["email"]] if c.get("email") else []) + ["f:" + f for f in fps]
+        for k in keys:
+            self._pool[k].append((pos, c))
+
+    def _candidates(self, keys: List[str]) -> List[dict]:
+        """Candidates under any of these keys, once each, in pool order (stored records first, then this run's new rows)."""
+        seen: Dict[int, dict] = {}
+        for k in keys:
+            for pos, c in self._pool.get(k, ()):
+                seen.setdefault(pos, c)
+        return [seen[p] for p in sorted(seen)]
 
     async def commit(self) -> None:
         """Write the external IDs this batch found, claimed or created."""
@@ -330,7 +360,8 @@ async def resolve_external(obj: str, external_id: str) -> Optional[str]:
 # --- The account index ---------------------------------------------------------------------------------------------------
 
 ACCOUNT_FIELDS = {"_id": 0, "id": 1, "name": 1, "key": 1, "domain": 1, "country": 1, "region": 1, "owner": 1, "external_id": 1, "deal_count_source": 1,
-                  "placeholder": 1, "created_from": 1, "aliases": 1, "organization_id": 1, "merged_into": 1, "in_source": 1}
+                  "open_deals_source": 1, "closed_won_amount": 1, "placeholder": 1, "created_from": 1, "aliases": 1, "organization_id": 1,
+                  "merged_into": 1, "in_source": 1}
 
 
 class Accounts:
@@ -339,6 +370,7 @@ class Accounts:
         self.by_ext: Dict[str, str] = {}
         self.by_domain: Dict[str, List[dict]] = defaultdict(list)
         self.by_key: Dict[str, List[dict]] = defaultdict(list)
+        self.by_word: Dict[str, List[dict]] = defaultdict(list)  # each word of an account's name: finds 'Acme Pharma' from 'Acme Pharmaceuticals'
         self.placeholders: Dict[str, dict] = {}
 
     def add(self, a: dict) -> None:
@@ -360,6 +392,25 @@ class Accounts:
         for kk in {k, *(cm.company_key(x) for x in a.get("aliases") or [])}:
             if kk:
                 self.by_key[kk].append(a)
+        for w in set((k or "").split()):
+            if len(w) >= 3:
+                self.by_word[w].append(a)
+
+    def similar(self, key: str, limit: int = 3) -> List[Tuple[dict, float]]:
+        """Accounts whose name is close to `key` but not the same (token-set ratio >= SIMILAR_NAME), best first. Rare words
+        first: a word on more than 2,000 accounts ('university', 'group') finds nothing on its own."""
+        words = sorted((w for w in set(key.split()) if len(w) >= 3 and w in self.by_word), key=lambda w: len(self.by_word[w]))
+        seen: Dict[str, dict] = {}
+        for w in words:
+            if len(self.by_word[w]) > 2000:
+                break
+            for a in self.by_word[w]:
+                seen.setdefault(a["id"], a)
+        import crm_lines
+        out = [(a, crm_lines.token_set_ratio(key, a.get("_key") or "")) for a in seen.values() if a.get("_key") != key and not a.get("merged_into")]
+        out = [x for x in out if x[1] >= SIMILAR_NAME]
+        out.sort(key=lambda x: (-x[1], -(_deals_in_digiprise(x[0])), x[0].get("name") or ""))
+        return out[:limit]
 
     def live(self, aid: Optional[str]) -> Optional[str]:
         seen = 0
@@ -405,6 +456,11 @@ def decide_contact(c: dict, idx: Accounts, free_extra: Iterable[str] = ()) -> Tu
             same = [a for a in pool if a.get("country") == c["country"]]
             if same:
                 pool, ev = same, ev + ["country"]
+            else:  # a German contact of a company with a UK and a US account: the account in the contact's region
+                reg = cm.region(None, c["country"])
+                same = [a for a in pool if a.get("country") and cm.region(None, a["country"]) == reg] if reg != "Not recorded" else []
+                if len(same) == 1:
+                    pool, ev = same, ev + ["region"]
         if len(pool) > 1 and ckey:
             same = [a for a in pool if a.get("_key") == ckey]
             if same:
@@ -412,10 +468,16 @@ def decide_contact(c: dict, idx: Accounts, free_extra: Iterable[str] = ()) -> Tu
         if len(pool) == 1:
             a = pool[0]
             if ckey and name_cands and a.get("_key") != ckey and a not in name_cands:
+                if similar_names(ckey, a.get("_key") or ""):
+                    # 'Acme' at acme.com, whose account is 'Acme Pharma': one company written two ways. The other 'Acme'
+                    # accounts are on other domains (sister accounts, grouped under one company by the repair).
+                    return a["id"], 0.92, ev + ["similar_name"], []
                 # The email says one account, the company name another: a person decides.
                 sug = [(a["id"], 0.7, ev)] + [(b["id"], 0.6, ["name"]) for b in name_cands[:2]]
                 return None, 0.0, [], sug
             conf = 0.98 if ckey and a.get("_key") == ckey else 0.92
+            if "region" in ev:
+                conf = 0.9
             return a["id"], conf, ev + (["name"] if ckey and a.get("_key") == ckey and "name" not in ev else []), []
         return None, 0.0, [], [(a["id"], 0.6, ev + ["several_accounts"]) for a in pool[:3]]
     if name_cands:
@@ -476,17 +538,50 @@ def decide_deal(d: dict, idx: Accounts, contact_accounts: List[str], free_extra:
     key = cm.company_key(d.get("company_name")) if d.get("company_name") else ""
     cands = idx.by_key.get(key, []) if key else []
     if not cands:
-        return None, 0.0, [], []
+        # No account of that name: the closest names are suggested (never linked on their own: 'Acme' is also in
+        # 'Acme Pharma' and 'Acme Foods').
+        return None, 0.0, [], [(a["id"], round(0.6 + (0.2 if _deals_in_digiprise(a) else 0.0), 2), ["similar_name"] + (
+            ["digiprise_deals"] if _deals_in_digiprise(a) else [])) for a, _r in (idx.similar(key) if key else [])]
+    ev0 = ["name"]
+    # 'Associated Company' names the company Digiprise associates the deal with, and that company's record counts its
+    # deals (associateddeals, open_deals, closedwonamount). Of several accounts with the name, one with no deals is not it.
+    # The exact name, legal form included ('Kitachi LLC' rather than 'Kitachi GmbH'), still outranks a deal count: when
+    # the filter would drop every exact match, the scores below decide.
+    dealt = [a for a in cands if _deals_in_digiprise(a)]
+    nk = cm.name_key(d.get("company_name"))
+    exact = [a for a in cands if cm.name_key(a.get("name")) == nk]
+    if dealt and len(dealt) < len(cands) and (not exact or any(a in dealt for a in exact)):
+        cands, ev0 = dealt, ev0 + ["digiprise_deals"]
     if len(cands) == 1:
         a = cands[0]
         if d.get("country") and a.get("country") and d["country"] != a["country"]:
-            return None, 0.0, [], [(a["id"], 0.7, ["name", "country_differs"])]
-        return a["id"], 0.95, ["name"], []
+            if _deals_in_digiprise(a):
+                return a["id"], 0.9, ev0 + ["country_differs"] + (["digiprise_deals"] if "digiprise_deals" not in ev0 else []), []
+            return None, 0.0, [], [(a["id"], 0.7, ev0 + ["country_differs"])]
+        return a["id"], 0.95, ev0, []
     ranked = sorted(cands, key=lambda a: -_name_score(d, a))
     s0, s1 = _name_score(d, ranked[0]), _name_score(d, ranked[1])
     if s0 - s1 >= 0.15:
-        return ranked[0]["id"], 0.9, ["name", "best_of_%d" % len(cands)], []
-    return None, 0.0, [], [(a["id"], round(min(0.85, 0.5 + max(0.0, _name_score(d, a))), 2), ["name", "several_accounts"]) for a in ranked[:3]]
+        return ranked[0]["id"], 0.9, ev0 + ["best_of_%d" % len(cands)], []
+    return None, 0.0, [], [(a["id"], round(min(0.85, 0.5 + max(0.0, _name_score(d, a))), 2), ev0 + ["several_accounts"]) for a in ranked[:3]]
+
+
+SIMILAR_NAME = 0.9  # token-set ratio of two company keys for 'similar' (suggestions, and a contact's domain account)
+
+
+def similar_names(a: str, b: str) -> bool:
+    """'acme' and 'acme pharma' (one name starts the other, whole words), or two spellings of one name ('acme
+    pharmaceuticals' and 'acme pharmaceutical', a whole-string ratio >= SIMILAR_NAME). 'abb' and 'abbvie' are not similar."""
+    if not a or not b:
+        return False
+    if a == b or b.startswith(a + " ") or a.startswith(b + " "):
+        return True
+    import difflib
+    return difflib.SequenceMatcher(None, a, b).ratio() >= SIMILAR_NAME
+
+
+def _deals_in_digiprise(a: dict) -> bool:
+    return bool((a.get("deal_count_source") or 0) > 0 or (a.get("open_deals_source") or 0) > 0 or (a.get("closed_won_amount") or 0) > 0)
 
 
 # --- The plan: what links and caches should be ---------------------------------------------------------------------------
@@ -1067,8 +1162,8 @@ async def backfill(log: Optional["_Log"], dry: bool) -> Counter:
                 if (k or None) != (d.get("company_key") or None):
                     new["company_key"] = k
                 fp = cm.fingerprints("deal", d)
-            if fp != (d.get("fingerprints") or []):
-                new["fingerprints"] = fp
+            if obj == "deal" and fp != (d.get("fingerprints") or []):
+                new["fingerprints"] = fp  # accounts and contacts work theirs out when needed (crm.NOT_STORED)
             if new:
                 pending.append((d["id"], {f: d.get(f) for f in new}, new))
                 counts[f"{obj}_backfilled"] += 1
@@ -1118,7 +1213,8 @@ async def plan_orgs(plan: Plan) -> None:
         if len(countries) < 2:
             continue
         doms = {a.get("domain") for a in accs if a.get("domain")}
-        conf = 0.9 if len(doms) <= 1 else 0.75
+        labels = {cm.registrable(d).split(".")[0] for d in doms}  # acme.com, acme.de and acme.co.uk: one company's country sites
+        conf = 0.9 if len(doms) <= 1 or len(labels) == 1 else 0.75
         groups.append((accs, conf, ["same_name", "several_countries"]))
     links = Links(rows, plan)
     for accs, conf, ev in groups:
@@ -1985,7 +2081,15 @@ async def review_links(user: dict = Depends(get_current_admin), kind: Optional[s
         else:
             g["suggestions"].append(r)
     order = {"deal_account": 0, "deal_contact": 1, "account_org": 2, "contact_account": 3}
-    items = sorted(groups.values(), key=lambda g: order.get(g["kind"], 9))
+    # People first who matter now: with deals in Digiprise, then the most recently active (most of a large contact queue
+    # has neither: on the export of 16 Dec 2026, 23 of about 6,000).
+    cids = [g["from"]["id"] for g in groups.values() if g["kind"] == "contact_account"]
+    people: Dict[str, dict] = {}
+    for i in range(0, len(cids), 5000):
+        async for c in db.crm_contacts.find({"id": {"$in": cids[i:i + 5000]}}, {"_id": 0, "id": 1, "deal_count_source": 1, "last_activity": 1}):
+            people[c["id"]] = c
+    items = sorted(groups.values(), key=lambda g: (people.get(g["from"]["id"]) or {}).get("last_activity") or "", reverse=True)
+    items.sort(key=lambda g: (order.get(g["kind"], 9), not ((people.get(g["from"]["id"]) or {}).get("deal_count_source") or 0) > 0))
     if sc["scope"] != "all":
         keep = []
         for g in items:
