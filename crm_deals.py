@@ -1,5 +1,4 @@
-"""MarkHub CRM: deals with product lines, the product catalogue, pipelines, weighted value, quotas and approvals
-(build spec §3, §4 and the deal, product, pipeline and weighting parts of §7). The rules themselves live in crm_lines.py.
+"""MarkHub CRM: deals with product lines, the product catalogue, pipelines, weighted value, quotas and approvals. The rules themselves live in crm_lines.py.
 
 Collections
   crm_products            the catalogue {id, name, family, aliases, list_price?, unit, kind, active}
@@ -283,7 +282,7 @@ async def _manager_email(owner: Optional[str]) -> Optional[str]:
 
 
 async def notify(user_email: Optional[str], kind: str, title: str, body: str, deal: dict) -> None:
-    """One row in the CRM inbox (spec §5, crm_work.notify): at most one per person, kind and deal a day."""
+    """One row in the CRM inbox: at most one per person, kind and deal a day."""
     import crm_work
     await crm_work.notify(user_email, kind, title, body, entity={"obj": "deal", "id": deal["id"]})
 
@@ -529,7 +528,7 @@ async def _apply_roles(deal_id: str, primary: Optional[str], roles: Optional[Lis
 
 @router.post("/deals", status_code=201, dependencies=[can_work])
 async def create_deal(body: DealCreate, user: dict = Depends(get_current_admin)):
-    """A new deal on an account, with its primary contact, pipeline, stage and product lines (spec §7)."""
+    """A new deal on an account, with its primary contact, pipeline, stage and product lines."""
     import crm
     import crm_links
     ctx = await context()
@@ -1249,7 +1248,7 @@ async def schedule_reweigh(reason: str, user: Optional[dict] = None) -> None:
 
 
 async def refresh_learned(force: bool = False) -> bool:
-    """Learned rep factors, once a day (spec §4). True when they changed."""
+    """Learned rep factors, once a day. True when they changed."""
     import crm
     w = await weighting_cfg()
     today = _today()

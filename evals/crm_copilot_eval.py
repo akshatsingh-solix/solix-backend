@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure Sol for CRM (crm_copilot.py, build spec §13) on evals/crm_copilot_golden.json.
+"""Measure Sol for CRM (crm_copilot.py) on evals/crm_copilot_golden.json.
 
   python3 evals/crm_copilot_eval.py            # offline: no network, no tokens (the CI gate)
   python3 evals/crm_copilot_eval.py --live     # the configured private provider answers instead of the script

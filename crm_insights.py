@@ -1,4 +1,4 @@
-"""MarkHub CRM insights (build spec §5, §7, §11, §12): home per persona, quota pace, forecast with weekly snapshots, the
+"""MarkHub CRM insights: home per persona, quota pace, forecast with weekly snapshots, the
 board, global search, the generic query (Compare and the report builder) and Data health.
 
 Every number comes from crm_metrics.py over the deals the person may see (crm.deals_for), and every KPI response

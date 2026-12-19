@@ -217,7 +217,7 @@ ORIGIN = {"csv": "digiprise_csv", "api": "digiprise_api", "webhook": "digiprise_
 
 _SKIP_EXTRA = {"deal": 80, "company": 10, "contact": 8}
 _LOCAL_FIELDS = ("stage", "amount", "close_date", "owner", "next_step", "forecast_category")
-# Field ownership (spec §6): when both sides changed a field and the change times tie (or Digiprise sent none), the
+# Field ownership: when both sides changed a field and the change times tie (or Digiprise sent none), the
 # owner's value stays. Digiprise owns what its users maintain; MarkHub owns what only MarkHub has.
 DIGIPRISE_OWNED = {"deal": {"name", "stage", "pipeline", "owner", "close_date", "amount"},
                    "company": {"name", "domain", "owner", "country", "industry"},

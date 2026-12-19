@@ -249,7 +249,7 @@ async def ensure_default_sequences() -> None:
     if not await _db().sequences.find_one({"name": PERSONA_SEQUENCE["name"]}, {"_id": 1}) and await _db().sequences.count_documents({}) > 0:
         await _db().sequences.insert_one({"id": str(uuid.uuid4()), **PERSONA_SEQUENCE, "active": True, "provider": None, "instantly_campaign_id": None, "ab_winner": None,
                                           "created_by": "system", "created_at": now_iso(), "updated_at": now_iso()})
-    # The shipped first email once carried a link; an unedited copy gets the plain-text version (spec §10).
+    # The shipped first email once carried a link; an unedited copy gets the plain-text version.
     await _db().sequences.update_many({"name": PERSONA_SEQUENCE["name"], "steps.0.body_b": OLD_FIRST_B}, {"$set": {"steps.0.body_b": PERSONA_SEQUENCE["steps"][0]["body_b"]}})
     if await _db().sequences.count_documents({}) == 0:
         for s in DEFAULT_SEQUENCES + [PERSONA_SEQUENCE]:
@@ -1656,7 +1656,7 @@ def _clean_steps(steps: list) -> list:
 
 
 def lint_sequence(seq: dict) -> List[str]:
-    """Deliverability advice for a sequence (spec §10): no links in the first email, touches 3-5 days apart."""
+    """Deliverability advice for a sequence: no links in the first email, touches 3-5 days apart."""
     out = []
     steps = seq.get("steps") or []
     if steps and any(re.search(r"https?://|\{resource_link\}|<a\s", steps[0].get(k) or "", re.I) for k in ("body_a", "body_b", "body")):

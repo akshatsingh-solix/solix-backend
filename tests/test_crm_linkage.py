@@ -1,4 +1,4 @@
-"""CRM linkage (build spec §2, defects L1-L11): Digiprise-shaped CSV and API rows through crm.ingest and relink, asserting the
+"""CRM linkage: Digiprise-shaped CSV and API rows through crm.ingest and relink, asserting the
 correct links. Ported from the linkage audit's reproduction suite; each test is one failure mode it found. All names,
 domains and amounts are invented."""
 import os

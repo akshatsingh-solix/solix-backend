@@ -200,7 +200,7 @@ async def readiness() -> dict:
     unverified = [c for c, r in (settings.get("country_policies") or {}).items() if not r.get("verified")]
     checks.append(_check("live", "country_rules", "Country rules confirmed by counsel", "warn" if unverified else "ok",
                          f"{len(unverified)} country rule(s) not yet confirmed" if unverified else "every edited country rule is confirmed",
-                         "Have counsel confirm each country row in Outbound → Compliance (spec §9).", "/admin/outbound?tab=compliance"))
+                         "Have counsel confirm each country row in Outbound → Compliance.", "/admin/outbound?tab=compliance"))
     visitors_on = bool((await rs.radar_settings()).get("collectors", {}).get("visitors", True))
     checks.append(_check("live", "visitor_review", "Website-visitor signals reviewed", "ok" if not visitors_on or settings.get("visitor_review_ref") else "warn",
                          ("off" if not visitors_on else f"lawful-basis review {settings['visitor_review_ref']}") if not visitors_on or settings.get("visitor_review_ref")

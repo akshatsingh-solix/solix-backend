@@ -1,4 +1,4 @@
-"""MarkHub CRM: the one place every KPI is computed (build spec §11 metric integrity, §12 the generic query).
+"""MarkHub CRM: the one place every KPI is computed.
 
 Every number the CRM shows (home, forecast, analytics, compare, reports, Sol's tools) comes from these functions, so
 the same deal is counted the same way everywhere. The rules:
@@ -423,7 +423,7 @@ def median(xs: List[float]) -> Optional[float]:
     return statistics.median(xs) if xs else None
 
 
-# --- The generic query (spec §12) -----------------------------------------------------------------------------------------
+# --- The generic query -----------------------------------------------------------------------------------------
 
 FILTER_FIELDS = {"pipeline": "pipeline_key", "stage_group": "stage_group", "stage": "stage", "owner": "owner", "team": "team", "region": "region",
                  "country": "country", "family": None, "product": None, "deal_type": "deal_type", "source": "source",

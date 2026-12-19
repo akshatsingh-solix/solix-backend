@@ -1,4 +1,4 @@
-"""Push (two_way): MarkHub changes reach Digiprise through the ops outbox (build spec §6).
+"""Push (two_way): MarkHub changes reach Digiprise through the ops outbox.
 
 * Per-object adapters: company, contact and deal create/update, contact anonymise (GDPR erasure) by contactId. The
   method and path of each come from the connection (`push_paths`); the field names are Digiprise's own (camelCase).

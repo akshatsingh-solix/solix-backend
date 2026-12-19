@@ -1,4 +1,4 @@
-"""MarkHub CRM: products, deal lines, pipelines and weighted value (build spec §3, §4), kept free of I/O like crm_model.py.
+"""MarkHub CRM: products, deal lines, pipelines and weighted value, kept free of I/O like crm_model.py.
 
 Products and product lines
   * The catalogue (`crm_products`) holds every product a deal can carry, each in a product line (a family such as

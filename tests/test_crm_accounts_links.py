@@ -1,4 +1,4 @@
-"""CRM accounts, companies, contacts and links through the API (build spec §1, §2, §7): create, edit, move, merge, the
+"""CRM accounts, companies, contacts and links through the API: create, edit, move, merge, the
 Needs linking queue, the link repair job (dry run, apply, undo) and who may see what. All data is invented."""
 import os
 

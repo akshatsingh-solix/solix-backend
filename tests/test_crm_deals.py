@@ -1,4 +1,4 @@
-"""CRM deals with product lines, the catalogue, pipelines, weighted value, quotas and approvals (build spec §3, §4, §7):
+"""CRM deals with product lines, the catalogue, pipelines, weighted value, quotas and approvals:
 the worked example, backward / skipped / won / lost moves, currency, the line mandate, product inference, the product
 repair job (dry run, apply, undo), the Needs product lines queue, the weighted waterfall and approvals. All data is
 invented."""
@@ -106,7 +106,7 @@ def catalogue(extra=()):
     return cl.Catalogue([{**p, "id": uuid.uuid4().hex} for p in cl.default_catalogue()] + list(extra))
 
 
-# --- the weighting rule (spec §4) -----------------------------------------------------------------------------------------
+# --- the weighting rule -----------------------------------------------------------------------------------------
 
 WORKED = {"family_overrides": {"commercial": {"Services": {"presentation": 0.4, "pricing": 0.8}}}}
 LINES = [{"id": "a", "product": "Enterprise Archiving", "family": "Archiving", "value_usd": 100000},
@@ -174,7 +174,7 @@ def test_currency_conversion_on_a_line():
         cl.build_line({"value": 5, "currency": "XYZ"}, {"id": "p", "name": "Masking"}, fx, "t")
 
 
-# --- product inference (spec §3) ------------------------------------------------------------------------------------------
+# --- product inference ------------------------------------------------------------------------------------------
 
 def test_inference_single_product_is_applied():
     r = cl.infer({"products": ["Solix Enterprise Archiving"], "amount": 100000}, catalogue())
@@ -275,7 +275,7 @@ def test_analytics_by_product_line_uses_line_values(app):
     assert "Unassigned" in r["notes"][0]
 
 
-# --- creating and editing deals (spec §7) ---------------------------------------------------------------------------------
+# --- creating and editing deals ---------------------------------------------------------------------------------
 
 def _product(client, name):
     return next(p for p in client.get("/api/admin/crm/products").json()["products"] if p["name"] == name)

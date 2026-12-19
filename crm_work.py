@@ -1,4 +1,4 @@
-"""MarkHub CRM: work management and notifications (build spec §5): tasks, the activity timeline, the CRM inbox
+"""MarkHub CRM: work management and notifications: tasks, the activity timeline, the CRM inbox
 (notifications inside MarkHub) and signals ("deals that need you").
 
 Collections

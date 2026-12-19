@@ -765,7 +765,7 @@ def test_chat_message_times_always_increase():
     assert stamps == sorted(stamps) and len(set(stamps)) == len(stamps)
 
 
-# ---------- privacy, cache key, unfinished answers, logging, lanes, eval runs (spec §9) ----------
+# ---------- privacy, cache key, unfinished answers, logging, lanes, eval runs ----------
 def test_contact_details_reach_only_private_models(chat_app, monkeypatch):
     from fastapi.testclient import TestClient
     import sol_config

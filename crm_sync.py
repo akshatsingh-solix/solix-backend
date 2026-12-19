@@ -1,4 +1,4 @@
-"""Digiprise connection: one config, one switch (build spec §6). Connecting Digiprise is configuration, not code.
+"""Digiprise connection: one config, one switch. Connecting Digiprise is configuration, not code.
 
 One config (`settings.digiprise_connection`) holds the address, the token, the webhook secret, the pull settings and the
 push settings. The old Settings > Integrations `digiprise_url` and the `DIGIPRISE_TOKEN` / `DIGIPRISE_URL` variables are
