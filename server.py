@@ -505,6 +505,7 @@ async def on_startup():
     # of them but one, or run one separate worker container with OPS_LOOP=1 and the rest with 0.
     if os.environ.get("OPS_LOOP", "1") != "0":
         await _step("resume migrations", resume_interrupted())  # website migration jobs cut short by a restart
+        await _step("crm radar sync", crm.queue_radar_sync_once())  # CRM accounts and contacts into Radar, once per version
         asyncio.create_task(crm.resume_imports())  # CRM imports cut short by a restart
         asyncio.create_task(storage.startup_tasks())  # storage clean-up (never deletes CRM data)
         asyncio.create_task(_rescore_loop())

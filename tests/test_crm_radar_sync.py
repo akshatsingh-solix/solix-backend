@@ -176,3 +176,16 @@ def test_radar_accounts_off_only_links(app):
     finally:
         run(crm.save_settings({"radar_accounts": "deals"}))
     assert run(crm.promote_to_radar()) == 1
+
+
+def test_first_start_queues_the_radar_sync_once(app):
+    _, db, _ = app
+    run(db.settings.delete_many({"key": "crm_migrations"}))
+    run(db.crm_imports.delete_many({"object": "links"}))
+    jid = run(crm.queue_radar_sync_once())
+    job = run(db.crm_imports.find_one({"id": jid}, {"_id": 0}))
+    assert job["status"] == "linking" and job["filename"] == "Sync CRM into Radar"
+    assert run(crm.queue_radar_sync_once()) is None  # once per version
+    run(crm.work())  # the import worker runs it like any rebuild
+    done = run(db.crm_imports.find_one({"id": jid}, {"_id": 0}))
+    assert done["status"] == "done" and "linked_radar_accounts_linked" in done["counts"]
