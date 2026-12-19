@@ -1,4 +1,4 @@
-"""MarkHub CRM: products, deal lines, pipelines and weighted value (build spec §3, §4), kept free of I/O like crm_model.py.
+"""MarkHub CRM: products, deal lines, pipelines and weighted value, kept free of I/O like crm_model.py.
 
 Products and product lines
   * The catalogue (`crm_products`) holds every product a deal can carry, each in a product line (a family such as
@@ -462,15 +462,26 @@ def default_pipelines() -> List[dict]:
     return [
         {"key": "commercial", "name": "Commercial", "digiprise_id": "7", "aliases": ["s", "commercial", "sales", "sales pipeline", "default"], **base},
         {"key": "vvp", "name": "VVP", "digiprise_id": "8", "aliases": ["vvp"], **base},
-        {"key": "japan", "name": "Japan", "digiprise_id": "9", "aliases": ["japan", "jp", "solix japan"], **base},
         {"key": "partner_pursuits", "name": "Partner pursuits", "aliases": ["partner pursuits", "partner pursuit"], **base},
     ]
+
+
+# Pipelines Solix does not run separately: their deals belong to another one. Japan (Digiprise pipeline 9) is Commercial.
+RETIRED_PIPELINES = {"japan": "commercial"}
+RETIRED_DIGIPRISE_IDS = {"9": "commercial"}
+RETIRED_NAMES = {"japan": "commercial", "jp": "commercial", "solix japan": "commercial"}
 
 
 def pipeline_key_of(deal: dict, pipelines: List[dict]) -> Optional[str]:
     """Which pipeline a deal is in: its Digiprise pipeline ID, else its pipeline name; blank means Commercial. None for a
     name no pipeline knows (the caller adds an inactive pipeline for an admin to map)."""
     pid = cm.text(deal.get("pipeline_id"), 40)
+    if pid in RETIRED_DIGIPRISE_IDS:
+        return RETIRED_DIGIPRISE_IDS[pid]
+    if deal.get("pipeline_key") in RETIRED_PIPELINES:
+        return RETIRED_PIPELINES[deal["pipeline_key"]]
+    if cm.name_key(deal.get("pipeline")) in RETIRED_NAMES:
+        return RETIRED_NAMES[cm.name_key(deal.get("pipeline"))]
     if pid:
         for p in pipelines:
             if p.get("digiprise_id") and str(p["digiprise_id"]) == pid:

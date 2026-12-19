@@ -1,4 +1,4 @@
-"""Sol for CRM, the staff Copilot (build spec §13): a chat agent that answers from the live CRM, exactly, and shows its
+"""Sol for CRM, the staff Copilot: a chat agent that answers from the live CRM, exactly, and shows its
 working.
 
 How a turn runs
@@ -602,7 +602,7 @@ async def t_movement(args: dict, user: dict) -> dict:
 
 @_tool("get_board", "The pipeline board: each stage of a pipeline with its deal count, amount and weighted value and the biggest deals, plus deals "
        "won and lost in the last 30 days.",
-       {"pipeline": {"type": "string", "description": "commercial (default), vvp, japan or partner_pursuits"}, "owner": {"type": "string"},
+       {"pipeline": {"type": "string", "description": "commercial (default), vvp or partner_pursuits"}, "owner": {"type": "string"},
         "family": {"type": "string"}},
        status="Reading the board…", objects=(r"\bboard\b", r"\bstages?\b", r"\bfunnel\b", r"\bkanban\b"),
        examples=("show the pipeline board", "how much is in each stage", "deals by stage", "what is in negotiation"))
@@ -1151,13 +1151,22 @@ How you work:
 7. Link the records you mention: [Name](/admin/crm/deals/ID), [Name](/admin/crm/accounts/ID), [Name](/admin/crm/companies/ID), [Name](/admin/crm/contacts/ID).
 8. For a chart, call make_chart with the ref of a result (for example "r1"). Never draw charts in text. Use a short markdown table when comparing more than three things.
 9. You can only propose changes, with the propose_* tools: save a report, create a task, draft a note, set a reminder. They change nothing until the person presses Confirm, so say "I've prepared it: press Confirm to save it", never that it is done. You cannot edit or delete records. To open a screen, use open_view.
-10. Be brief and direct: the answer first, then the detail that supports it. Plain words, no jargon."""
+10. Be brief and direct: the answer first, then the detail that supports it. Plain words, no jargon.
+11. People open you from any MarkHub screen. Questions about how to use MarkHub (where something is, what a screen does, how to do a task) are answered from the MarkHub guide below, with a link to the screen. Questions about selling, wording an email or a call plan are welcome too; keep those free of invented figures. Anything about the CRM's records or numbers still comes from the tools.
+
+## MarkHub guide
+- [Dashboard](/admin): the day at a glance across marketing and sales.
+- [Journey](/admin/pipeline): signal to sales end to end. [Radar](/admin/radar) finds and qualifies accounts (to do, new for you, ready for outreach, deep-dive review, territories, setup and sources). [Outbound](/admin/outbound) holds contacts, approvals, sequences, deliverability and channels, replies, reply review, compliance and health. [Leads](/admin/leads) is the hand-off: MQL, SAL, SQL and beyond.
+- Sales CRM: [Home](/admin/crm) (my day, team, overview), [Pipeline](/admin/crm/pipeline) (board, list, forecast; drag a card to change stage), [Accounts](/admin/crm/accounts) (one company in one country; a company groups its accounts across geographies), [Contacts](/admin/crm/contacts), [Tasks](/admin/crm/tasks), [Activity](/admin/crm/activity), [Reports](/admin/crm/reports) (revenue, report builder, movement, saved reports), [Compare](/admin/crm/compare) (side-by-side panes with any filter and period), [Data & sync](/admin/crm/data) (data health, needs-linking queue, Digiprise import and connection), [CRM settings](/admin/crm/settings) (pipelines and stage percentages, products, weighting, quotas, notifications).
+- New deal: the New button on any CRM screen. A deal sits on one account, has a primary contact, and needs a value for each product line from the qualified stage on. Its weighted value is the stage percentage of each line, tuned per product line and rep.
+- Inbound: [Form inbox](/admin/inbox), [Sol chats](/admin/conversations) (website visitor chats and Sol control), [Events](/admin/events). Content and web: [Content](/admin/content), [SEO](/admin/seo), [Website](/admin/website), [Migrate](/admin/migrate). Workspace: [AI tools](/admin/tools), [Settings](/admin/settings).
+- Shortcuts: Ctrl+K (Cmd+K) jumps to any screen; Ctrl+J (Cmd+J) opens Sol."""
 PROMPT_VERSION = llm_log.version("crm_copilot", SYSTEM)
 RETRY = ("(Automatic check) These figures in your answer are not in this turn's tool results: {bad}. Use only figures from tool results "
          "(call a tool if you need one), or leave the figure out, and answer again.")
 
 
-async def context_block(user: dict, focus: Optional[dict]) -> Tuple[str, List[float]]:
+async def context_block(user: dict, focus: Optional[dict], page: Optional[dict] = None) -> Tuple[str, List[float]]:
     import crm
     import crm_insights
     today = _today()
@@ -1174,6 +1183,9 @@ async def context_block(user: dict, focus: Optional[dict]) -> Tuple[str, List[fl
     if focus:
         lines.append(f"They are looking at {focus['obj'].replace('company', 'account').replace('organization', 'company')} {focus.get('name')!r} "
                      f"(id {focus['id']}).")
+    if page and (page.get("title") or page.get("path")):
+        where = " ".join(re.sub(r"[^\w /&·.,?=-]", "", page.get(k) or "")[:120] for k in ("title", "path")).strip()
+        lines.append(f"They are on the MarkHub screen: {where}.")
     return "\n".join(lines), [x for x in (quota,) if x]
 
 
@@ -1199,6 +1211,7 @@ class Turn:
         self.question = question
         self.history = history or []
         self.focus = focus
+        self.page: Optional[dict] = None  # the MarkHub screen the question was asked from
         self.complete = complete
         self.thread_id = thread_id
         self.ctx = tr.Ctx(surface=SURFACE, user=user, mode="write", extra={"thread_id": thread_id})
@@ -1328,7 +1341,7 @@ class Turn:
     async def run(self) -> AsyncIterator[dict]:
         if self.complete is None:
             raise RuntimeError("No model")
-        intro, ctx_numbers = await context_block(self.user, self.focus)
+        intro, ctx_numbers = await context_block(self.user, self.focus, self.page)
         tools = await self.tools()
         self.known.add_text(self.question)
         for x in ctx_numbers:
@@ -1432,10 +1445,16 @@ class Focus(BaseModel):
     id: str = Field(min_length=1, max_length=80)
 
 
+class Page(BaseModel):
+    path: str = Field(default="", max_length=200)
+    title: str = Field(default="", max_length=120)
+
+
 class MessageIn(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     thread_id: Optional[str] = Field(default=None, max_length=60)
     context: Optional[Focus] = None
+    page: Optional[Page] = None
 
 
 def _admit(user: dict) -> None:
@@ -1499,6 +1518,7 @@ async def post_message(body: MessageIn, user: dict = Depends(get_current_admin))
     user_msg = _compact({"id": _id(), "role": "user", "text": body.message.strip(), "at": now_iso(), "context": focus})
     reply_id = _id()
     turn = Turn(user, body.message.strip(), history=history, focus=focus, complete=complete, thread_id=thread["id"])
+    turn.page = body.page.model_dump() if body.page else None
 
     async def generate():
         global _inflight

@@ -1,4 +1,4 @@
-"""CRM work management, notifications and insights (build spec §5, §7, §11, §12): tasks, activities and the timeline,
+"""CRM work management, notifications and insights: tasks, activities and the timeline,
 the CRM inbox (dedupe, preferences, own items only) and every notification generator, signals with one-click actions,
 home KPIs per persona, quota pace, forecast with weekly snapshots, the board, global search scope, the generic query
 with comparison panes, Data health, and the people map built from the editable roster. All data is invented."""

@@ -1,4 +1,4 @@
-"""Content, SEO, migration, events and outbox fixes (spec §9): gated text stays behind the form, /unlock only for the
+"""Content, SEO, migration, events and outbox fixes: gated text stays behind the form, /unlock only for the
 item the form was for, the public content list pages past 200, read-only staff never spend Semrush units, editors
 can preview and cancel migrations, promo use counts survive a settings save, and the outbox never resends or
 double-queues. In-process against an in-memory Mongo; invented data only."""

@@ -1150,7 +1150,7 @@ async def import_radar(data: dict, by: str) -> dict:
                 "score": r.get("Score"), "verdict": r.get("Verdict"), "headline": r.get("Headline"), "summary": r.get("Summary"), "trigger": r.get("Trigger"),
                 "evidence": [{"n": i + 1, "title": e.get("Title"), "url": e.get("URL"), "date": e.get("Date")} for i, e in enumerate(r.get("Evidence") or [])],
                 "why_solix_wins": r.get("Why Solix Wins"), "contacts": [{"name": c.get("Name"), "title": c.get("Title"), "linkedin_url": c.get("LinkedIn URL") or None} for c in r.get("Contacts") or []],
-                "first_touch": {"subject": ft.get("Subject"), "body": ft.get("Body")}, "gaps": r.get("Gaps"), "provider": "leads_radar", "model": "claude-code",
+                "first_touch": {"subject": ft.get("Subject"), "body": ft.get("Body")}, "gaps": r.get("Gaps"), "provider": "leads_radar", "model": "leads_radar",
                 "reviewed_by": f"imported by {by}", "reviewed_at": now_iso(), "created_at": r.get("Date") or now_iso(), "checks": [],
             }
             research_docs.append(doc)

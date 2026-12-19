@@ -1,7 +1,7 @@
 """Patterns found by loading the real Digiprise export of 16 Dec 2026 (locally, never committed) through the import path,
 each reproduced with invented names, domains and amounts: CSV quoting, owner IDs that are names, junk contact names and
 deal types, the email-domain column, twin deals spelled differently, storage per record, and the linking and review-queue
-rules tuned on that data (spec §11, build notes "BE-DATA")."""
+rules tuned on that data."""
 import os
 os.environ.setdefault("MONGO_URL", "mongodb://localhost:27017")
 os.environ.setdefault("DB_NAME", "solix_test")

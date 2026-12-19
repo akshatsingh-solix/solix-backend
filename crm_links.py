@@ -1,4 +1,4 @@
-"""MarkHub CRM: identity and links between deals, accounts, contacts and companies (build spec §1-§2).
+"""MarkHub CRM: identity and links between deals, accounts, contacts and companies.
 
 Identity
   * Every record keeps its MarkHub `id` forever. A Digiprise ID lives in `crm_external_ids` {obj, system, external_id,

@@ -1,4 +1,4 @@
-"""Digiprise connection: one config, one switch (build spec §6). Connecting Digiprise is configuration, not code.
+"""Digiprise connection: one config, one switch. Connecting Digiprise is configuration, not code.
 
 One config (`settings.digiprise_connection`) holds the address, the token, the webhook secret, the pull settings and the
 push settings. The old Settings > Integrations `digiprise_url` and the `DIGIPRISE_TOKEN` / `DIGIPRISE_URL` variables are
@@ -55,6 +55,7 @@ from pymongo import UpdateOne
 
 import cache
 import crm_model as cm
+import crm_lines as cl
 import database
 from auth import get_current_admin, require_roles
 from database import now_iso
@@ -574,7 +575,7 @@ class Maps:
         self._owner(base, "owner_user_id", "owner_raw")
         if obj == "deal":
             pid = cm.text(base.get("pipeline_id"), 40)
-            if pid and pid not in self.pipeline_ids:
+            if pid and pid not in self.pipeline_ids and pid not in cl.RETIRED_DIGIPRISE_IDS:  # a retired one (Japan) is Commercial
                 self.unmapped["pipelines"][pid] += 1
             sid = cm.text(base.get("stage_id"), 40)
             if sid:
@@ -738,7 +739,7 @@ async def fill_maps(kind: str, recs: List[dict]) -> int:
             pid, name = _ref_id(r, "pipelineId"), _ref_name(r)
             if not pid or not name:
                 continue
-            import crm_lines as cl
+
             pls = await db.crm_pipelines.find({}, {"_id": 0}).to_list(None)
             if any(str(p.get("digiprise_id") or "") == pid for p in pls):
                 continue
@@ -751,6 +752,8 @@ async def fill_maps(kind: str, recs: List[dict]) -> int:
         by_dp = {str(p.get("digiprise_id")): p for p in pls if p.get("digiprise_id")}
         for r in recs:
             sid, name = _ref_id(r, "stageId", "dealStageId"), _ref_name(r)
+            if str(r.get("pipelineId") or "") in cl.RETIRED_DIGIPRISE_IDS:
+                continue  # a retired pipeline's stage ids never go onto another pipeline's stages
             pl = by_dp.get(str(r.get("pipelineId") or "")) or by_dp.get("7")
             if not sid or not name or not pl:
                 continue

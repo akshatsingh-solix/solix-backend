@@ -105,7 +105,7 @@ def test_owner_only_and_crm_data_can_be_deleted(app, monkeypatch):
 
 
 def test_start_up_never_deletes_crm_data(app, monkeypatch):
-    # The one-time purge of 17 Dec 2026 is gone: a restart keeps every CRM record, marker or not (spec §6).
+    # The one-time purge of 17 Dec 2026 is gone: a restart keeps every CRM record, marker or not.
     _, db = app
     fake_usage(monkeypatch, [40])
 

@@ -1,5 +1,5 @@
 {
- "about": "Sol for CRM golden questions (build spec §13). Synthetic fixture: evals/crm_copilot_eval.py (invented names only). Each case is asked as `user` through the real agent; offline a scripted model plays `script`. See the eval for the checks.",
+ "about": "Sol for CRM golden questions. Synthetic fixture: evals/crm_copilot_eval.py (invented names only). Each case is asked as `user` through the real agent; offline a scripted model plays `script`. See the eval for the checks.",
  "cases": [
   {
    "id": "won-this-quarter",
@@ -267,7 +267,7 @@
      ]
     },
     {
-     "answer": "Pat Rep is behind: $100,000 won of a $400,000 quota (25%), needing $161,538 a week. Zed Other is close at 80% ($80,000 of $100,000)."
+     "answer": "Pat Rep is behind: $100,000 won of a $400,000 quota (25%). Zed Other is close at 80% ($80,000 of $100,000)."
     }
    ],
    "expect": {
@@ -279,8 +279,7 @@
     ],
     "numbers": [
      0.25,
-     0.8,
-     161538.46
+     0.8
     ],
     "verified": true
    }

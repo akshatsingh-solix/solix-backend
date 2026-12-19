@@ -1,4 +1,4 @@
-"""Platform and lead fixes (spec §9): idempotency never keeps credentials, CORS, sign-in timing, sessions end on
+"""Platform and lead fixes: idempotency never keeps credentials, CORS, sign-in timing, sessions end on
 password change and sign-out, stored-secret keys, default role templates, the dead-man's switch, the form inbox,
 the public form endpoint, concurrent beacons, chat captures and human stage decisions.
 In-process against an in-memory Mongo; invented people only."""

@@ -1,4 +1,4 @@
-"""CRM deals with product lines, the catalogue, pipelines, weighted value, quotas and approvals (build spec §3, §4, §7):
+"""CRM deals with product lines, the catalogue, pipelines, weighted value, quotas and approvals:
 the worked example, backward / skipped / won / lost moves, currency, the line mandate, product inference, the product
 repair job (dry run, apply, undo), the Needs product lines queue, the weighted waterfall and approvals. All data is
 invented."""
@@ -106,7 +106,7 @@ def catalogue(extra=()):
     return cl.Catalogue([{**p, "id": uuid.uuid4().hex} for p in cl.default_catalogue()] + list(extra))
 
 
-# --- the weighting rule (spec §4) -----------------------------------------------------------------------------------------
+# --- the weighting rule -----------------------------------------------------------------------------------------
 
 WORKED = {"family_overrides": {"commercial": {"Services": {"presentation": 0.4, "pricing": 0.8}}}}
 LINES = [{"id": "a", "product": "Enterprise Archiving", "family": "Archiving", "value_usd": 100000},
@@ -174,7 +174,7 @@ def test_currency_conversion_on_a_line():
         cl.build_line({"value": 5, "currency": "XYZ"}, {"id": "p", "name": "Masking"}, fx, "t")
 
 
-# --- product inference (spec §3) ------------------------------------------------------------------------------------------
+# --- product inference ------------------------------------------------------------------------------------------
 
 def test_inference_single_product_is_applied():
     r = cl.infer({"products": ["Solix Enterprise Archiving"], "amount": 100000}, catalogue())
@@ -275,7 +275,7 @@ def test_analytics_by_product_line_uses_line_values(app):
     assert "Unassigned" in r["notes"][0]
 
 
-# --- creating and editing deals (spec §7) ---------------------------------------------------------------------------------
+# --- creating and editing deals ---------------------------------------------------------------------------------
 
 def _product(client, name):
     return next(p for p in client.get("/api/admin/crm/products").json()["products"] if p["name"] == name)
@@ -507,10 +507,31 @@ def test_discount_above_threshold_needs_the_managers_approval(app):
 
 # --- pipelines, weighting settings, quotas -------------------------------------------------------------------------------------
 
+def test_japan_is_not_a_pipeline_of_its_own():
+    import crm_lines as cl
+    ps = cl.default_pipelines()
+    assert "japan" not in {p["key"] for p in ps}
+    for deal in ({"pipeline": "Japan"}, {"pipeline": "JP"}, {"pipeline_id": "9"}, {"pipeline_key": "japan"}):
+        assert cl.pipeline_key_of(deal, ps) == "commercial", deal
+
+
+def test_a_stored_japan_pipeline_is_folded_into_commercial(app):
+    client, db = app
+    import crm_deals
+    d = one(db, "Single archive")
+    run(db.crm_pipelines.insert_one({"key": "japan", "label": "Japan", "digiprise_id": "9", "stages": []}))
+    run(db.crm_deals.update_one({"id": d["id"]}, {"$set": {"pipeline_key": "japan", "pipeline": "Japan"}}))
+    run(crm_deals.ensure_seed())
+    run(crm_deals.reweigh_all("test"))
+    assert run(db.crm_pipelines.find_one({"key": "japan"})) is None
+    assert one(db, "Single archive")["pipeline_key"] == "commercial"
+    keys = {p["key"] for p in client.get("/api/admin/crm/pipelines").json()["pipelines"]}
+    assert "japan" not in keys
+
 def test_pipelines_are_seeded_and_editable(app):
     client, db = app
     ps = {p["key"]: p for p in client.get("/api/admin/crm/pipelines").json()["pipelines"]}
-    assert {"commercial", "vvp", "japan", "partner_pursuits"} <= set(ps) and ps["commercial"]["digiprise_id"] == "7" and ps["japan"]["digiprise_id"] == "9"
+    assert {"commercial", "vvp", "partner_pursuits"} <= set(ps) and "japan" not in ps and ps["commercial"]["digiprise_id"] == "7"
     assert "stalled" not in {s["key"] for s in ps["commercial"]["stages"]} and ps["commercial"]["require_lines_from"] == "qualified"
     d = one(db, "Single archive")
     r = client.put("/api/admin/crm/pipelines", json={"pipelines": [{"key": "commercial", "stages": [{"key": "qualified", "pct": 0.25}]}]})

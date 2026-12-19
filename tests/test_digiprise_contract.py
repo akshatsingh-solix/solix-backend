@@ -1,4 +1,4 @@
-"""Digiprise connection contract (build spec §6), against a fake Digiprise API and webhook.
+"""Digiprise connection contract, against a fake Digiprise API and webhook.
 
 The CSV copy is imported first; then the same records arrive through the API, the webhook, or come back as the echo of
 MarkHub's own pushes. Paging, cursors, 429 with Retry-After, 5xx, webhook retries, create echoes, the CSV-then-API claim

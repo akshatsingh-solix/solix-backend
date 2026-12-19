@@ -577,7 +577,10 @@ def test_resume_never_takes_over_a_live_run_or_another_kind(client):
     import radar_run
     now = datetime.now(timezone.utc)
     run(db().ops_runs.delete_many({"job": "radar_daily"}))
-    run(db().ops_runs.insert_one({"id": "live", "job": "radar_daily", "by": "schedule", "status": "running", "started_at": (now - timedelta(minutes=30)).isoformat(),
+    import ops
+    slot = ops.radar_slot(now)  # the live run started in today's slot, whatever time of day the test runs
+    started = max(now - timedelta(minutes=30), slot + timedelta(seconds=1)) if slot else now - timedelta(minutes=30)
+    run(db().ops_runs.insert_one({"id": "live", "job": "radar_daily", "by": "schedule", "status": "running", "started_at": started.isoformat(),
                                   "heartbeat_at": (now - timedelta(minutes=1)).isoformat(), "progress": {"steps_done": ["collect"]}}))
     me = {"id": "new", "by": "schedule", "started_at": now.isoformat(), "counts": {}}
     assert run(radar_run._resume_point(me)) == {}
