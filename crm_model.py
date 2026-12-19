@@ -939,7 +939,8 @@ def normalise_deal(raw: dict, *, today: Optional[str] = None, aliases: Optional[
     d["forecast_category"] = forecast_category(d.get("forecast_category"))
     d["deal_type"] = deal_type(d.get("deal_type_raw"))
     d["deal_type_check"] = deal_type_needs_check(d.get("deal_type_raw")) or None
-    d["source"] = deal_source(d.get("source_raw"))
+    # The lead source lives in its own field: `source` on a stored record is how it reached MarkHub (csv, api, webhook, markhub).
+    d["lead_source"] = deal_source(d.get("source_raw"))
     d["country"] = country(d.get("country_raw"))
     d["region"] = region(d.get("region_raw"), d["country"])
     d["sub_region"] = text(d.get("region_raw"), 60)

@@ -93,6 +93,7 @@ async def ensure_seed() -> None:
     """Pipelines and the default catalogue, added when missing (never replaced: admins edit them)."""
     db = _db()
     await _retire_pipelines()
+    await _backfill_lead_source()
     have = {p["key"] async for p in db.crm_pipelines.find({}, {"_id": 0, "key": 1})}
     new = [{**p, "id": _id(), "stages": cl.default_stages(), "created_at": now_iso()} for p in cl.default_pipelines() if p["key"] not in have]
     if new:
@@ -107,6 +108,18 @@ async def ensure_seed() -> None:
         await db.crm_products.insert_many(add)
     if new or add:
         cache.bump("crm")
+
+
+async def _backfill_lead_source() -> int:
+    """Deals stored before the lead source had its own field get it from the Digiprise value they came with. Once:
+    afterwards no deal is missing the field."""
+    db = _db()
+    ops_ = [UpdateOne({"id": d["id"]}, {"$set": {"lead_source": cm.deal_source(d.get("source_raw"))}})
+            async for d in db.crm_deals.find({"lead_source": {"$exists": False}}, {"_id": 0, "id": 1, "source_raw": 1})]
+    if ops_:
+        await db.crm_deals.bulk_write(ops_, ordered=False)
+        cache.bump("crm")
+    return len(ops_)
 
 
 # --- Context: what the rules need, loaded once per request or import ------------------------------------------------
