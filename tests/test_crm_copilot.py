@@ -1,4 +1,4 @@
-"""Sol for CRM, the staff Copilot (build spec §13): providers (private only unless an admin allows any, a clear 503 when
+"""Sol for CRM, the staff Copilot: providers (private only unless an admin allows any, a clear 503 when
 none), the SSE answer stream, threads private to their user, confirmed actions (dry run, single-use confirmation, cancel),
 feedback, suggestions, llm_calls and tool_audit logging, number verification, and scope enforcement inside every tool.
 The offline gate of evals/crm_copilot_eval.py (40+ golden cases with a scripted model) runs here too. All data is invented
@@ -439,3 +439,26 @@ def test_caveats_from_quality_blocks():
     assert notes[0] == "Based on 10 deals; 2 left out (created before the legacy cut-off: 2)."
     assert any("counted as USD" in n for n in notes) and any("not confirmed" in n for n in notes) and any("past" in n for n in notes)
     assert cc.caveats([]) == ([], None)
+
+
+def test_the_screen_the_question_comes_from_reaches_the_model():
+    import asyncio
+    import crm_copilot as cc
+    seen = {}
+
+    async def fake(messages, tools):
+        seen["system"] = messages[0]["content"]
+        return {"content": "Open [Compare](/admin/crm/compare) and add a pane.", "tool_calls": []}
+
+    user = {"id": "u1", "email": "rep@example.com", "role": "admin", "name": "Rep"}
+
+    async def go():
+        t = cc.Turn(user, "How do I compare two quarters?", complete=fake)
+        t.page = {"path": "/admin/radar", "title": "Radar <script>"}
+        return [ev async for ev in t.run()]
+    try:
+        asyncio.get_event_loop().run_until_complete(go())
+    except Exception:
+        pass
+    assert "MarkHub guide" in seen.get("system", "")
+    assert "They are on the MarkHub screen: Radar script /admin/radar." in seen["system"]
