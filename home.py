@@ -115,6 +115,8 @@ BUILDERS = {"rep": _rep, "manager": _manager, "marketing": _marketing, "complian
 
 async def _with_crm(builder, user: dict, access: dict) -> dict:
     out = await builder(user, access)
+    if builder in (_manager, _marketing):
+        out.update(await _lead_flow(user, access))
     if permissions.RANK[access.get("crm", "none")] >= 1:
         import crm
         try:
@@ -126,8 +128,22 @@ async def _with_crm(builder, user: dict, access: dict) -> dict:
     return out
 
 
+async def _lead_flow(user: dict, access: dict) -> dict:
+    """Where pipeline comes from (crm.lead_flow): leads, contacts and deals by source, for anyone who sees the CRM."""
+    if permissions.RANK[access.get("crm", "none")] < 1:
+        return {}
+    import crm
+    try:
+        if not await _db().crm_deals.find_one({}, {"_id": 1}):
+            return {}
+        return {"lead_flow": await crm.lead_flow(user, 365, leads=permissions.RANK[access.get("leads", "none")] >= 1)}
+    except Exception:  # Home always opens, even if this panel can't be built
+        return {}
+
+
 async def _executive(user: dict, access: dict) -> dict:
-    """The leadership overview is built in the browser; Home adds the CRM card (bookings vs quota and pace)."""
+    """The leadership overview is built in the browser; Home adds the CRM card (bookings vs quota and pace) and the
+    lead flow, so the dashboard shows the CRM's pipeline next to the marketing and Radar numbers."""
     out: dict = {}
     if permissions.RANK[access.get("crm", "none")] >= 1:
         import crm
@@ -140,6 +156,7 @@ async def _executive(user: dict, access: dict) -> dict:
             card = None
         if card:
             out["crm"] = card
+    out.update(await _lead_flow(user, access))
     return out
 
 
@@ -151,7 +168,7 @@ async def home(user: dict = Depends(get_current_admin), view: str = ""):
     if variant == "executive":
         data = await _executive(user, prof["access"]) or None
     else:
-        data = await _with_crm(builder, user, prof["access"]) if builder and variant in ("rep", "manager") else \
+        data = await _with_crm(builder, user, prof["access"]) if builder and variant in ("rep", "manager", "marketing") else \
             await builder(user, prof["access"]) if builder else None
     return {"dashboard": variant, "dashboards": permissions.DASHBOARDS if user.get("role") == "admin" else {variant: permissions.DASHBOARDS[variant]},
             "data": data}

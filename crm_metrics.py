@@ -239,6 +239,8 @@ def _group_values(d: dict, group: str, basis: str) -> List[Tuple[str, float]]:
         return [(k, 1.0) for k, _ in line_parts(d, group)]
     if group == "pipeline":
         return [(str(d.get("pipeline_key") or d.get("pipeline") or "Not recorded"), 1.0)]
+    if group == "source":  # the lead source (a record's own `source` is how it reached MarkHub)
+        return [(str(d.get("lead_source") or "Not recorded"), 1.0)]
     return [(str(d.get(group) or "Not recorded"), 1.0)]
 
 
@@ -426,7 +428,7 @@ def median(xs: List[float]) -> Optional[float]:
 # --- The generic query -----------------------------------------------------------------------------------------
 
 FILTER_FIELDS = {"pipeline": "pipeline_key", "stage_group": "stage_group", "stage": "stage", "owner": "owner", "team": "team", "region": "region",
-                 "country": "country", "family": None, "product": None, "deal_type": "deal_type", "source": "source",
+                 "country": "country", "family": None, "product": None, "deal_type": "deal_type", "source": "lead_source",
                  "forecast_category": "forecast_category", "company_id": "company_id", "quality": "quality", "license_type": "license_type",
                  "deployment": "deployment", "owner_active": None, "legacy": None, "amount": None, "days_in_stage": None}
 RANGE_FIELDS = {"amount", "days_in_stage"}

@@ -54,12 +54,33 @@ class RadarFilters(BaseModel):
     verified_only: bool = False  # every core fact verified (data_quality.py)
     industry: Optional[str] = None  # a Solix industry slug (data_quality.industry_slug)
     stage: Optional[str] = None  # buying stage (account_intel.STAGES)
+    crm: Optional[str] = None  # the account in Digiprise: any | customer | open | winback | none (CRM_FILTERS)
+
+
+# Digiprise filters: "winback" is an account whose last deal closed lost or with no opportunity, with nothing open and
+# not a customer: the accounts sales already knows that Radar can re-qualify.
+CRM_FILTERS = {"any": "In the CRM", "customer": "Customers", "open": "Open deal", "winback": "Lost or no opportunity: win back", "none": "Not in the CRM"}
+
+
+def crm_match(c: dict, which: str) -> bool:
+    dp = c.get("crm") or {}
+    if which == "none":
+        return not dp
+    if not dp:
+        return False
+    if which == "customer":
+        return bool(dp.get("customer"))
+    if which == "open":
+        return bool(dp.get("open_deal_count"))
+    if which == "winback":
+        return dp.get("last_closed_group") in ("lost", "no_opp") and not dp.get("open_deal_count") and not dp.get("customer")
+    return True
 
 
 def filters_dep(q: Optional[str] = None, competitor: Optional[str] = None, strength: Optional[str] = None, country: Optional[str] = None, state: Optional[str] = None,
                 territory: Optional[str] = None, owner: Optional[str] = None, status: Optional[str] = None, line: Optional[str] = None, segment: Optional[str] = None,
                 tab: str = "all", ready_only: bool = False, verified_only: bool = False, industry: Optional[str] = None,
-                stage: Optional[str] = None) -> RadarFilters:
+                stage: Optional[str] = None, crm: Optional[str] = None) -> RadarFilters:
     return RadarFilters(**{k: v for k, v in locals().items()})
 
 
@@ -128,6 +149,8 @@ def _passes(c: dict, f: RadarFilters, fresh: str, *, with_tab: bool = True) -> b
     if f.industry and c.get("industry_slug") != f.industry:
         return False
     if f.stage and (c.get("journey") or {}).get("stage") != f.stage:
+        return False
+    if f.crm in CRM_FILTERS and not crm_match(c, f.crm):
         return False
     if not with_tab or f.tab in ("all", "territory"):
         return True
@@ -212,6 +235,7 @@ async def _meta() -> dict:
         "products": [{"key": k, "label": v["label"]} for k, v in sorted(_pf().PRODUCTS.items(), key=lambda kv: kv[1]["label"])],
         "industries": [{"key": k, "label": v} for k, v in _dq().INDUSTRY_LABELS.items()], "data_fields": _dq().FIELDS,
         "stages": [{"key": k, "label": v} for k, v in _ai().STAGE_LABELS.items()],
+        "crm_filters": [{"key": k, "label": v} for k, v in CRM_FILTERS.items()],
     }
 
 
@@ -298,6 +322,7 @@ async def summary(f: RadarFilters = Depends(filters_dep), user: dict = Depends(g
         "trend": {"weeks": weeks, "series": [{"key": k, "product": (rm.COMPETITOR_BY_KEY.get(k) or {}).get("product", k), "counts": [v.get(w, 0) for w in weeks]}
                                              for k, v in sorted(trend.items(), key=lambda kv: -sum(kv[1].values()))[:6]]},
         "last_run": last,
+        "crm": {k: sum(1 for c in base if crm_match(c, k)) for k in CRM_FILTERS},
     }
 
 

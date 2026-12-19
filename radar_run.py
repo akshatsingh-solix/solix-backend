@@ -615,6 +615,17 @@ async def _daily_steps(run, steps, prior, done_steps, touched, scored, collected
     if "enrich" in steps and "enrich" not in done_steps:
         touched |= await enrich(run)
         await checkpoint("enrich")
+    if "collect" in steps and "crm" not in done_steps:
+        # Accounts found today meet Digiprise before they are scored: an open deal or a customer is excluded from outreach
+        # at once, and the CRM's own accounts and contacts are in Radar (crm.sync_radar, crm.sync_radar_contacts).
+        try:
+            import crm
+            if await _db().crm_companies.find_one({}, {"_id": 1}):
+                run["counts"]["crm_linked"] = await crm.sync_radar()
+                run["counts"]["crm_contacts"] = await crm.sync_radar_contacts()
+        except Exception:  # noqa: BLE001 - the CRM link never stops the Radar run
+            logger.exception("Radar run: linking to the CRM failed")
+        await checkpoint("crm")
     if "score" in steps and "score" not in done_steps:
         if "collect" in steps:
             # The accounts with new signals first, then the rest: decay moves every score a little each day.

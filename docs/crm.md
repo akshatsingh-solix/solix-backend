@@ -95,6 +95,19 @@ Who sees which deals: per role and per person (all / their team / their own), Se
 
 * **EchoLocate (G1):** open deal, existing customer, or a loss within the cooling-off days blocks automated outreach.
 * **Radar routing:** the Digiprise owner wins when that person is active.
+* **CRM in Radar** (Settings > CRM data > CRM in Radar): every CRM account with a deal, and every customer, also gets a
+  Radar account (or is linked to the one Radar already found, by domain, then name or alias), so signals, deep dives,
+  people search and product fit cover them: customers for cross-sell, closed-lost and no-opportunity accounts to win
+  back. Their CRM contacts become Radar contacts (source "our customer records" in the privacy notice); a person Radar
+  already has is linked by email, never doubled, and nothing typed on them is overwritten. Radar's "CRM status" filter
+  splits customers, open deals, win-back and accounts not in the CRM. It runs after every import or sync, after link
+  repairs, and in the daily Radar run before scoring. Choose "Every CRM account" or "Only link accounts Radar found" to
+  change the scope.
+* **Lead source:** a deal's lead source is `lead_source` (Sales, Marketing, Organic, Partner, Renewal, BDR, Other);
+  `source` is how the record reached MarkHub (csv, api, webhook, markhub). Home's "Where pipeline comes from" groups
+  MarkHub's inbound leads (by channel) and the CRM's contacts and deals (by lead source, using the marketing detail when
+  the source is just "Marketing") into one set of source families, with the open pipeline, won and win rate of each
+  (`GET /api/admin/crm/lead-flow?days=365`).
 * **Leads and accounts:** the lead and account drawers show the CRM company, deals and owner.
 * **Home:** reps and managers see their pipeline, deals closing this quarter, overdue deals and the week's moves; executives
   get the same card with quota pace.
