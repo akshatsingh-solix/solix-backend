@@ -602,7 +602,7 @@ async def t_movement(args: dict, user: dict) -> dict:
 
 @_tool("get_board", "The pipeline board: each stage of a pipeline with its deal count, amount and weighted value and the biggest deals, plus deals "
        "won and lost in the last 30 days.",
-       {"pipeline": {"type": "string", "description": "commercial (default), vvp, japan or partner_pursuits"}, "owner": {"type": "string"},
+       {"pipeline": {"type": "string", "description": "commercial (default), vvp or partner_pursuits"}, "owner": {"type": "string"},
         "family": {"type": "string"}},
        status="Reading the board…", objects=(r"\bboard\b", r"\bstages?\b", r"\bfunnel\b", r"\bkanban\b"),
        examples=("show the pipeline board", "how much is in each stage", "deals by stage", "what is in negotiation"))

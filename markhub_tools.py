@@ -264,7 +264,7 @@ api_tool("crm_contact_get", "One person in the CRM (Digiprise) in full: their ac
          examples=("open this person's crm record", "which deals is this person on", "what role does she play on our deals", "who is he in digiprise"))
 api_tool("crm_pipeline_board", "The pipeline board: each stage of a pipeline with its deals, amount and weighted value, and deals won and lost recently.",
          access="read", feature="crm", method="GET", path="/api/admin/crm/board",
-         props={"pipeline": {"type": "string", "enum": ["commercial", "vvp", "japan", "partner_pursuits"]}, "owner": S, "family": S},
+         props={"pipeline": {"type": "string", "enum": ["commercial", "vvp", "partner_pursuits"]}, "owner": S, "family": S},
          examples=("show the pipeline board", "deals in each stage", "what is in contract stage", "VVP board", "my deals by stage"))
 
 # --- Outbound (EchoLocate) ----------------------------------------------------------------------------------------

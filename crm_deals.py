@@ -75,9 +75,25 @@ async def ensure_indexes() -> None:
     await ensure_seed()
 
 
+async def _retire_pipelines() -> None:
+    """Once per database: a pipeline Solix doesn't run separately (Japan) is removed, and any deal filed under it is
+    re-filed under the pipeline it belongs to and reweighed there (in the background: start-up doesn't wait)."""
+    db = _db()
+    gone = [p["key"] async for p in db.crm_pipelines.find({"key": {"$in": list(cl.RETIRED_PIPELINES)}}, {"_id": 0, "key": 1})]
+    if not gone:
+        return
+    await db.crm_pipelines.delete_many({"key": {"$in": gone}})
+    cache.bump("crm")
+    moved = await db.crm_deals.count_documents({"pipeline_key": {"$in": gone}})
+    logger.info("Retired pipelines %s; %d deal(s) move to the pipelines they belong to", gone, moved)
+    if moved:
+        asyncio.create_task(reweigh_all(f"Pipeline {', '.join(gone)} folded into Commercial"))
+
+
 async def ensure_seed() -> None:
     """Pipelines and the default catalogue, added when missing (never replaced: admins edit them)."""
     db = _db()
+    await _retire_pipelines()
     have = {p["key"] async for p in db.crm_pipelines.find({}, {"_id": 0, "key": 1})}
     new = [{**p, "id": _id(), "stages": cl.default_stages(), "created_at": now_iso()} for p in cl.default_pipelines() if p["key"] not in have]
     if new:
