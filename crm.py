@@ -1741,6 +1741,26 @@ async def run_import(import_id: Optional[str] = None) -> None:
     await work()
 
 
+RADAR_SYNC_VERSION = "radar_sync_v1"  # bump to run the CRM -> Radar sync again once after a deploy
+
+
+async def queue_radar_sync_once() -> Optional[str]:
+    """The CRM -> Radar sync runs after imports, syncs, link repairs and the daily Radar run. A database that already
+    holds CRM data gets it once on the first start-up of a version that changes it, as a "links" job in the import list
+    (shown in Data & sync, resumed after a restart). Returns the job id when one was queued."""
+    db = _db()
+    flags = await db.settings.find_one({"key": "crm_migrations"}, {"_id": 0}) or {}
+    if RADAR_SYNC_VERSION in (flags.get("done") or []) or not await db.crm_deals.find_one({}, {"_id": 1}):
+        return None
+    await db.settings.update_one({"key": "crm_migrations"}, {"$addToSet": {"done": RADAR_SYNC_VERSION}, "$set": {"updated_at": now_iso()}}, upsert=True)
+    if await db.crm_imports.find_one({"object": "links", "status": "linking"}):
+        return None  # a rebuild already waiting does the same work
+    job = {"id": _id(), "upload_id": None, "object": "links", "filename": "Sync CRM into Radar", "status": "linking", "by": "system",
+           "created_at": now_iso(), "rows_finished_at": now_iso(), "counts": {}, "heartbeat_at": None}
+    await db.crm_imports.insert_one(dict(job))
+    return job["id"]
+
+
 async def resume_imports() -> None:
     """Called at start-up and by the ops loop: continue imports nobody is running; clear old leftover uploads."""
     if await _waiting():
