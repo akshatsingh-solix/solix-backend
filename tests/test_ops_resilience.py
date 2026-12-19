@@ -68,7 +68,7 @@ def test_resume_continues_from_the_checkpoint(db, monkeypatch):
     """A run cut off after collecting and scoring some accounts: the next attempt skips what's done and finishes."""
     calls = {"collect": 0, "enrich": 0, "scored": [], "research": 0, "digest": 0}
 
-    async def collect(r):
+    async def collect(r, *_a, **_k):
         calls["collect"] += 1
         return {"c1", "c2"}
 
@@ -96,7 +96,9 @@ def test_resume_continues_from_the_checkpoint(db, monkeypatch):
     monkeypatch.setattr(rs, "ensure_size_migration", nothing)
     run(db.companies.insert_many([{"id": f"c{i}"} for i in range(1, 6)]))
     now = datetime.now(timezone.utc)
-    started = now - (now - ops.radar_slot(now)) / 2  # earlier today, inside the current daily slot
+    slot = now - timedelta(hours=3)  # the daily slot began three hours ago, whatever time of day the test runs
+    monkeypatch.setattr(ops, "radar_slot", lambda at: slot)
+    started = now - (now - slot) / 2  # earlier today, inside the current daily slot
     run(db.ops_runs.insert_one({"id": "cut", "job": "radar_daily", "status": "running", "started_at": started.isoformat(),
                                 "heartbeat_at": (started + timedelta(minutes=5)).isoformat(),
                                 "progress": {"steps_done": ["collect", "enrich", "migration"], "touched": ["c1", "c2"], "scored": ["c1", "c2", "c3"],
