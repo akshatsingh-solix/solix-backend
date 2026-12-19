@@ -23,7 +23,7 @@ Actions (no silent writes)
 
 Models
   llm.py with tool calling, routed by Sol control (sol_config). CRM data is internal, so only providers marked private
-  (keeps prompts out of training) answer unless an admin sets `crm_copilot_privacy` to "any" in Settings > AI. With
+  (keeps prompts out of training) answer unless an admin sets `crm_copilot_privacy` to "any" (Sol > Control, or the not-ready card). With
   none, the endpoints answer 503 with a setup message. Every model call is logged in `llm_calls`; every route, tool
   call and dry run in `tool_audit` with the user.
 
@@ -102,10 +102,16 @@ async def ensure_indexes() -> None:
 
 # --- Providers --------------------------------------------------------------------------------------------------------------------
 
-NOT_CONFIGURED = ("Sol for CRM needs an AI provider that keeps CRM data out of model training. An admin can add one (for example "
-                  "OpenAI, a local model or a custom endpoint) and mark it private in Settings > AI, or allow other providers for "
-                  "the CRM assistant there.")
-SWITCHED_OFF = "Sol for CRM is switched off. An admin can switch it on in Settings > AI."
+NOT_CONFIGURED = ("None of the AI providers set up may read CRM data: only ones marked private (OpenAI's API, a local model or a custom "
+                  "endpoint) may. An admin can allow the providers Sol already uses, or mark one private in Sol > Control.")
+SWITCHED_OFF = "Sol for CRM is switched off. An admin can switch it on in Sol > Control."
+NO_PROVIDERS = ("No AI provider is set up on the server. Add a key for one (for example GROQ_API_KEY or OPENAI_API_KEY) to the backend "
+                "service's environment, then come back here.")
+
+
+def not_ready_message(cfg: sol_config.SolConfig) -> str:
+    """Why no provider may answer: none is set up at all, or none of those set up is allowed to read CRM data."""
+    return NOT_CONFIGURED if llm.configured_providers() else NO_PROVIDERS
 
 
 def providers_for(cfg: sol_config.SolConfig) -> List[llm.Provider]:
@@ -125,7 +131,7 @@ async def readiness() -> dict:
         return {"ready": True, "privacy": cfg.crm_copilot_privacy, "providers": ["scripted"]}
     ps = providers_for(cfg)
     if not ps:
-        return {"ready": False, "code": "copilot_not_configured", "message": NOT_CONFIGURED, "privacy": cfg.crm_copilot_privacy}
+        return {"ready": False, "code": "copilot_not_configured", "message": not_ready_message(cfg), "privacy": cfg.crm_copilot_privacy}
     return {"ready": True, "privacy": cfg.crm_copilot_privacy, "providers": [p.name for p in ps]}
 
 
@@ -1645,7 +1651,7 @@ async def get_settings(user: dict = Depends(get_current_admin)):
     cfg = await sol_config.load(fresh=True)
     ps = providers_for(cfg)
     return {"enabled": cfg.crm_copilot_enabled, "privacy": cfg.crm_copilot_privacy, "answer_chain": [f"{p.name}/{m}" for p in ps for m in p.models],
-            "ready": bool(ps) and cfg.crm_copilot_enabled, "message": None if ps else NOT_CONFIGURED}
+            "ready": bool(ps) and cfg.crm_copilot_enabled, "message": None if ps else not_ready_message(cfg)}
 
 
 @router.put("/settings", dependencies=[admin_only])

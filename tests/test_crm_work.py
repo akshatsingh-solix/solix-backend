@@ -514,3 +514,47 @@ def test_sol_tools_are_registered_read_only_and_routed():
         assert t.access == "read" and t.feature == "crm"
     import tool_router_eval
     assert tool_router_eval.evaluate()["gates_passed"]
+
+
+# --- computed pages are cached, and a change shows at once ----------------------------------------------------------------------
+
+def test_home_is_computed_once_and_a_change_shows_at_once(app, monkeypatch):
+    """On a tenth of a CPU a page computed on every visit held every other request up: the same page is served from
+    memory, and any CRM write (a task, a deal edit) drops it so the next read is fresh."""
+    client, db = app
+    calls = {"n": 0}
+    real = crm_insights.home
+
+    async def counted(*a, **kw):
+        calls["n"] += 1
+        return await real(*a, **kw)
+
+    monkeypatch.setattr(crm_insights, "home", counted)
+    cache.bump("crm_view")
+    pat = _user(client, "pat.rep@example.com", "sales")
+    first = pat.get("/api/admin/crm/home", params={"persona": "rep"}).json()
+    assert pat.get("/api/admin/crm/home", params={"persona": "rep"}).json() == first
+    assert calls["n"] == 1
+    client.get("/api/admin/crm/home", params={"persona": "leader"})  # another person, another page
+    assert calls["n"] == 2
+    t = pat.post("/api/admin/crm/tasks", json={"type": "call", "title": "Cache check", "deal_id": did(db, "Bravo commit"), "due_at": TODAY.isoformat()})
+    assert t.status_code == 201
+    after = pat.get("/api/admin/crm/home", params={"persona": "rep"}).json()
+    assert calls["n"] == 3 and any(x["id"] == t.json()["id"] for x in after["tasks"]["today"])
+    deals_gen = cache.generation("crm")
+    bravo = did(db, "Bravo commit")
+    assert client.patch(f"/api/admin/crm/deals/{bravo}", json={"next_step": "Send the order form"}).status_code == 200
+    assert cache.generation("crm") > deals_gen  # a record write reloads the shared deal data too
+    pat.get("/api/admin/crm/home", params={"persona": "rep"})
+    assert calls["n"] == 4
+
+
+def test_a_failed_write_keeps_the_cache():
+    import crm_view
+    g = cache.generation("crm_view"), cache.generation("crm")
+    crm_view.invalidate_on_write("POST", "/api/admin/crm/tasks", 422)
+    crm_view.invalidate_on_write("GET", "/api/admin/crm/deals", 200)
+    crm_view.invalidate_on_write("POST", "/api/admin/leads", 200)
+    assert (cache.generation("crm_view"), cache.generation("crm")) == g
+    crm_view.invalidate_on_write("PATCH", "/api/admin/crm/tasks/x", 200)
+    assert cache.generation("crm_view") > g[0] and cache.generation("crm") == g[1]

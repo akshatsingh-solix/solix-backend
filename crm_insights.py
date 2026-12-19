@@ -448,7 +448,8 @@ async def _customer_health(deals: List[dict], today: str) -> dict:
 async def get_home(user: dict = Depends(get_current_admin), persona: Optional[Literal["rep", "manager", "leader"]] = None, period: Optional[str] = None,
                    pipeline: Optional[str] = None, exclude_partner: bool = False):
     """The CRM home for a persona: rep "My day", manager "Team", leadership "Overview"."""
-    return await home(user, persona, period, pipeline, exclude_partner)
+    import crm_view
+    return await crm_view.cached(user, 'home', {'persona': persona, 'period': period, 'pipeline': pipeline, 'exclude_partner': exclude_partner}, lambda: home(user, persona, period, pipeline, exclude_partner))
 
 
 # --- Forecast ---------------------------------------------------------------------------------------------------------------------
@@ -462,6 +463,12 @@ class CallIn(BaseModel):
 
 @router.get("/forecast")
 async def get_forecast(user: dict = Depends(get_current_admin), period: Optional[str] = None, pipeline: Optional[str] = None, owner: Optional[str] = None,
+                       family: Optional[str] = None, include_overdue: bool = False, exclude_partner: bool = False):
+    import crm_view
+    return await crm_view.cached(user, 'forecast', {'period': period, 'pipeline': pipeline, 'owner': owner, 'family': family, 'include_overdue': include_overdue, 'exclude_partner': exclude_partner}, lambda: _get_forecast_compute(user=user, period=period, pipeline=pipeline, owner=owner, family=family, include_overdue=include_overdue, exclude_partner=exclude_partner))
+
+
+async def _get_forecast_compute(user: dict = Depends(get_current_admin), period: Optional[str] = None, pipeline: Optional[str] = None, owner: Optional[str] = None,
                        family: Optional[str] = None, include_overdue: bool = False, exclude_partner: bool = False):
     """Commit, best case, weighted and left to target for a period: by month, by rep (with the manager's call) and by
     product line (line values), plus how the forecast moved week by week."""
@@ -583,6 +590,12 @@ async def forecast_snapshot(today: Optional[str] = None) -> Optional[dict]:
 
 @router.get("/board")
 async def get_board(user: dict = Depends(get_current_admin), pipeline: str = "commercial", owner: Optional[str] = None, family: Optional[str] = None,
+                    q: Optional[str] = None, closed_days: int = Query(30, ge=0, le=365), per_stage: int = Query(50, ge=1, le=300)):
+    import crm_view
+    return await crm_view.cached(user, 'board', {'pipeline': pipeline, 'owner': owner, 'family': family, 'q': q, 'closed_days': closed_days, 'per_stage': per_stage}, lambda: _get_board_compute(user=user, pipeline=pipeline, owner=owner, family=family, q=q, closed_days=closed_days, per_stage=per_stage))
+
+
+async def _get_board_compute(user: dict = Depends(get_current_admin), pipeline: str = "commercial", owner: Optional[str] = None, family: Optional[str] = None,
                     q: Optional[str] = None, closed_days: int = Query(30, ge=0, le=365), per_stage: int = Query(50, ge=1, le=300)):
     """The pipeline board: one column per open stage of the pipeline (amount, weighted, count and the deal cards), plus
     deals won and lost in the last `closed_days` days."""
@@ -726,6 +739,11 @@ async def run_report(report_id: str, user: dict = Depends(get_current_admin), fo
 
 @router.get("/data-health")
 async def data_health(user: dict = Depends(get_current_admin)):
+    import crm_view
+    return await crm_view.cached(user, 'data_health', {}, lambda: _data_health_compute(user=user))
+
+
+async def _data_health_compute(user: dict = Depends(get_current_admin)):
     """Completeness and link quality of the deals you can see, each figure with the queue that fixes it."""
     import crm
     raw = await crm.deals_for(user)

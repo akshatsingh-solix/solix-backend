@@ -155,7 +155,7 @@ async def context() -> Ctx:
             await ensure_seed()
             pipelines = await db.crm_pipelines.find({}, {"_id": 0}).to_list(None)
         return products, pipelines, await weighting_cfg(), await families()
-    products, pipelines, wcfg, fams = await cache.memo("crm", "deal_ctx", 60, load)
+    products, pipelines, wcfg, fams = await cache.memo("crm", "deal_ctx", 900, load)
     return Ctx(products, [dict(p) for p in pipelines], wcfg, await crm.settings(), fams)
 
 
