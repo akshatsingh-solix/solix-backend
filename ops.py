@@ -307,6 +307,13 @@ async def watchdog(ping: bool = False) -> list:
     limit = int(os.environ.get("MEMORY_LIMIT_MB") or 512)
     if rss:
         await check("memory", rss < 0.8 * limit, "API memory", f"{rss} MB of {limit} MB" + (" (over 80%: the host restarts the API at 100%)" if rss >= 0.8 * limit else ""))
+    import perf
+    load = perf.stats()
+    if load["samples"] >= 30:  # how long a request waits before the API even looks at it (event loop lag)
+        slow = (load["lag_ms_p95"] or 0) >= LAG_WARN_MS
+        await check("responsiveness", not slow, "API responsiveness",
+                    f"requests waited up to {load['lag_ms_p95']:.0f} ms (95th percentile, last 5 minutes; worst {load['lag_ms_max']:.0f} ms)"
+                    + (": something is holding the CPU; see Ops > Health > load" if slow else ""))
 
     # EchoLocate spec additions: model shutdowns, human queues, uncertain sends, LLM volume.
     import deliverability
@@ -429,18 +436,25 @@ async def keep_awake() -> None:
 _last_yield = 0.0
 
 
+LAG_WARN_MS = float(os.environ.get("LAG_WARN_MS") or 500)
+
+
 async def breathe(every_ms: float = 50) -> None:
     """Let the web server answer requests during long loops in background jobs.
 
     The API runs on a fraction of one CPU (Render free: 0.1). A loop that scores hundreds of accounts without
     awaiting holds the event loop for many seconds, Render's 5-second health check times out, and the instance is
-    restarted mid-job. Calling this inside such loops hands control back at least every `every_ms` of work."""
+    restarted mid-job. Calling this inside such loops hands control back at least every `every_ms` of work, and
+    while other people's requests are being served it waits a little longer so they are answered first."""
     global _last_yield
     import time as _t
     now = _t.monotonic()
     if (now - _last_yield) * 1000 >= every_ms:
         _last_yield = now
         await asyncio.sleep(0.01)  # a real pause, not sleep(0): requests waiting on I/O get a turn
+        import perf
+        if perf.others_waiting():  # people are waiting for pages: they go first, for up to a quarter of a second
+            await perf.yield_to_requests()
         _last_yield = _t.monotonic()
 
 
@@ -634,7 +648,9 @@ async def health():
     checks, runs, pending, failed, alerts, links = await asyncio.gather(
         watchdog(), db.ops_runs.find({}, {"_id": 0, "notes": 0}).sort("started_at", -1).to_list(40), db.ops_outbox.count_documents({"status": "pending"}),
         db.ops_outbox.count_documents({"status": {"$in": ["failed", "dead_letter"]}}), db.ops_alerts.find({}, {"_id": 0}).sort("created_at", -1).to_list(20), integrations())
-    return {"checks": checks, "runs": runs, "outbox": {"pending": pending, "failed": failed}, "alerts": alerts, "integrations": links}
+    import perf
+    return {"checks": checks, "runs": runs, "outbox": {"pending": pending, "failed": failed}, "alerts": alerts, "integrations": links,
+            "load": {**perf.stats(), "memory_mb": memory_mb()}}
 
 
 @router.get("/runs")

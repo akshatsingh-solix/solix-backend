@@ -38,6 +38,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import AsyncIterator, Dict, Iterable, List, Literal, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+import perf  # exports are built whole in memory: a few at a time (perf.heavy_slot)
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from pymongo import UpdateOne
@@ -2151,7 +2152,7 @@ def _csv(rows: List[dict], cols: List[Tuple[str, str]]) -> str:
     return buf.getvalue()
 
 
-@router.get("/export/deals.csv")
+@router.get("/export/deals.csv", dependencies=[Depends(perf.heavy_slot)])
 async def export_deals(user: dict = Depends(get_current_admin), f: Filters = Depends(_filter_params), basis: str = "closed_on", preset: Optional[str] = None,
                        start: Optional[str] = None, end: Optional[str] = None):
     deals = await deals_for(user, f)
@@ -2166,7 +2167,7 @@ async def export_deals(user: dict = Depends(get_current_admin), f: Filters = Dep
     return Response(_csv(deals, cols), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=markhub-deals.csv"})
 
 
-@router.get("/export/analytics.csv")
+@router.get("/export/analytics.csv", dependencies=[Depends(perf.heavy_slot)])
 async def export_analytics(user: dict = Depends(get_current_admin), f: Filters = Depends(_filter_params), group: str = "owner", split: Optional[str] = None,
                            basis: str = "closed_on", preset: Optional[str] = "ytd", start: Optional[str] = None, end: Optional[str] = None,
                            compare: Literal["none", "prev", "yoy", "custom"] = "none", compare_start: Optional[str] = None, compare_end: Optional[str] = None):

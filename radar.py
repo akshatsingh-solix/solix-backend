@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Literal, Optional, Union
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
+import perf  # exports are built whole in memory: a few at a time (perf.heavy_slot)
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -898,7 +899,7 @@ async def legacy(owner: Optional[str] = None, user: dict = Depends(get_current_a
     return await rs.legacy_export(await _export_owner(owner, user))
 
 
-@router.get("/export.xlsx", dependencies=[can_work])
+@router.get("/export.xlsx", dependencies=[can_work, Depends(perf.heavy_slot)])
 async def export_xlsx(owner: Optional[str] = None, user: dict = Depends(get_current_admin)):
     data = await rs.legacy_export(await _export_owner(owner, user))
     runs = await _db().ops_runs.find({"job": {"$regex": "^radar"}}, {"_id": 0}).sort("started_at", -1).limit(200).to_list(200)
