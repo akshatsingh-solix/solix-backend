@@ -8,6 +8,12 @@ services:
     # Render only routes traffic to a new deploy once this answers, so deploys don't 502.
     healthCheckPath: /api/
     envVars:
+      # Memory and CPU on the 512 MB / 0.1 CPU plan (perf.py, database.py). glibc gives every thread its own
+      # memory arena by default; two keep the API's memory flat under concurrent requests.
+      - key: MALLOC_ARENA_MAX
+        value: "2"
+      - key: PYTHONUNBUFFERED
+        value: "1"
       - key: MONGO_URL
         sync: false
       - key: DB_NAME

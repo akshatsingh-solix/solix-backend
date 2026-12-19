@@ -5,7 +5,8 @@ from pathlib import Path
 from typing import List, Optional
 from xml.sax.saxutils import escape
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
+import perf  # exports are built whole in memory: a few at a time (perf.heavy_slot)
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from reportlab.lib import colors
@@ -59,7 +60,7 @@ def _clean(t: Optional[str]) -> str:
     return escape(re.sub(r"\s+", " ", t or "").strip())
 
 
-@router.post("/pdf")
+@router.post("/pdf", dependencies=[Depends(perf.heavy_slot)])
 async def press_pdf(req: PressPdfRequest):
     s = _styles()
     buf = io.BytesIO()

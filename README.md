@@ -53,6 +53,10 @@ fully with just MongoDB configured.
 - **Caching**: gzip, ETag/304 and `Cache-Control` on public content, a short
   in-process cache for published content and reports, and a 180-day TTL on
   raw events.
+- **Load and memory** ([`perf.py`](perf.py)): sized for one process on 512 MB and a tenth of a CPU. JSON responses
+  are encoded once by the C encoder (about 9x less CPU on large lists, same output); exports and generated files run
+  `HEAVY_CONCURRENCY` (2) at a time; long background jobs pause while people are waiting for pages; database and
+  worker threads are capped; uvloop and httptools serve HTTP. Ops > Health shows memory and how long requests wait.
 
 ## Radar and EchoLocate
 

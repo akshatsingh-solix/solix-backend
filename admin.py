@@ -6,6 +6,7 @@ from datetime import datetime, timezone, timedelta
 from typing import Optional, List, Literal
 
 from fastapi import APIRouter, Depends, Query, HTTPException
+import perf  # exports are built whole in memory: a few at a time (perf.heavy_slot)
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
 
@@ -82,7 +83,7 @@ async def list_submissions(type: Optional[str] = None, q: Optional[str] = None, 
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
 
-@router.get("/submissions/export")
+@router.get("/submissions/export", dependencies=[Depends(perf.heavy_slot)])
 async def export_submissions(type: Optional[str] = None, q: Optional[str] = None, status: Optional[str] = None, owner: Optional[str] = None,
                              mode: str = Depends(internal_traffic.view_mode)):
     docs = await db.submissions.find(_query(type, q, status, owner, mode), {"_id": 0}).sort("created_at", -1).to_list(10000)

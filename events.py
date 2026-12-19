@@ -31,6 +31,7 @@ from html import escape
 from typing import Dict, List, Literal, Optional
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request
+import perf  # exports are built whole in memory: a few at a time (perf.heavy_slot)
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
 
@@ -657,7 +658,7 @@ def _registrations_workbook(headers: list, data: list) -> io.BytesIO:
     return buf
 
 
-@admin.get("/{slug}/registrations-export")
+@admin.get("/{slug}/registrations-export", dependencies=[Depends(perf.heavy_slot)])
 async def export(slug: str, format: Literal["csv", "xlsx"] = "csv", q: Optional[str] = None, status: Optional[str] = None, ticket: Optional[str] = None,
                  interest: Optional[str] = None, checked_in: Optional[bool] = None, mode: str = Depends(internal_traffic.view_mode)):
     rows = await db.event_registrations.find(_reg_query(slug, q, status, ticket, interest, checked_in, mode), {"_id": 0}).sort("created_at", 1).to_list(50000)

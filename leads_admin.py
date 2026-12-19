@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Dict, List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+import perf  # exports are built whole in memory: a few at a time (perf.heavy_slot)
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, EmailStr, Field
 
@@ -399,7 +400,7 @@ def _leads_workbook(headers: list, rows: list, leads: list) -> io.BytesIO:
     return buf
 
 
-@router.get("/leads-export")
+@router.get("/leads-export", dependencies=[Depends(perf.heavy_slot)])
 async def export_leads(f: LeadFilters = Depends(filters_dep), format: Literal["csv", "xlsx"] = "csv", sort: str = "score"):
     cursor = db.leads.find(lead_query(f, await internal_traffic.view_mode(f.internal)), LEAD_LIST_FIELDS)
     for field, direction in SORTS.get(sort, SORTS["score"]):

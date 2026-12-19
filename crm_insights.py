@@ -16,6 +16,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Dict, List, Literal, Optional, Tuple
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+import perf  # exports are built whole in memory: a few at a time (perf.heavy_slot)
 from fastapi.responses import Response
 from pydantic import BaseModel, Field, ValidationError
 
@@ -713,13 +714,13 @@ def _csv(table: List[list]) -> str:
     return buf.getvalue()
 
 
-@router.post("/query/csv")
+@router.post("/query/csv", dependencies=[Depends(perf.heavy_slot)])
 async def post_query_csv(body: mx.QueryIn, user: dict = Depends(get_current_admin)):
     res = await run_query(user, body)
     return Response(_csv(mx.query_csv(res)), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=markhub-report.csv"})
 
 
-@router.get("/reports/{report_id}/run")
+@router.get("/reports/{report_id}/run", dependencies=[Depends(perf.heavy_slot)])
 async def run_report(report_id: str, user: dict = Depends(get_current_admin), format: Literal["json", "csv"] = "json"):
     """Run a saved report (its stored query payload) for the person asking: their scope applies, not the author's."""
     r = await _db().crm_reports.find_one({"id": report_id, "$or": [{"owner_id": user["id"]}, {"shared": True}]}, {"_id": 0})

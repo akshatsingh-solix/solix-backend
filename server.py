@@ -9,6 +9,7 @@ from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
+import perf  # noqa: E402 - JSON fast path, GC and thread limits, background jobs that give way to requests
 from database import db, client, now_iso
 from emailer import notify_lead
 from auth import router as auth_router, seed_admin, get_current_admin
@@ -49,7 +50,11 @@ async def _lifespan(_app):
     # Render (and any load balancer) only sends traffic once /api/ answers, and nothing answers until this returns.
     # So start-up gets STARTUP_WAIT_SECONDS: whatever is still running then (an index build on a large collection, a
     # slow database) finishes in the background while the API serves, instead of failing the deploy's health check.
+    perf.tune_runtime()
+    lag = asyncio.create_task(perf.lag_loop())
     boot = asyncio.create_task(on_startup())
+    # Once start-up is over, what it loaded stays for the life of the process: keep it out of every GC pass.
+    boot.add_done_callback(lambda _t: perf.freeze_after_startup())
     try:
         await asyncio.wait_for(asyncio.shield(boot), STARTUP_WAIT_SECONDS)
     except asyncio.TimeoutError:
@@ -61,9 +66,11 @@ async def _lifespan(_app):
     finally:
         if not boot.done():
             boot.cancel()
+        lag.cancel()
         await shutdown_db_client()
 
 
+perf.install()  # before the app is built: responses are encoded once, by the C JSON encoder
 app = FastAPI(title="Solix Technologies API", lifespan=_lifespan)
 api_router = APIRouter(prefix="/api")
 
@@ -320,7 +327,8 @@ app.add_middleware(crm_view.InvalidateOnWrite)
 app.add_middleware(resilience.Idempotency)
 
 # Compress JSON/CSV responses; tiny responses aren't worth the CPU.
-app.add_middleware(GZipMiddleware, minimum_size=800)
+# Level 6 instead of Starlette's 9: about a quarter less CPU per response for a few percent more bytes.
+app.add_middleware(GZipMiddleware, minimum_size=800, compresslevel=int(os.environ.get("GZIP_LEVEL", "6")))
 
 def cors_settings() -> dict:
     """CORS from CORS_ORIGINS. The admin signs in with a bearer header, never a cookie, so credentials are only
@@ -335,6 +343,8 @@ app.add_middleware(
     allow_headers=["*"],
     **cors_settings(),
 )
+# Outermost: counts the requests being served, so long background jobs pause between batches while people wait.
+app.add_middleware(perf.InFlight)
 
 
 STARTUP_WAIT_SECONDS = float(os.environ.get("STARTUP_WAIT_SECONDS", "20"))
